@@ -156,7 +156,7 @@ def _patch_mimo_run() -> None:
 
         self.exec_as_agent = MethodType(exec_as_agent_with_mimo, self)
         try:
-            return await original_run(self, instruction, environment, context)
+            return await original_run(self, instruction, environment, context, prompt_on_stdin=False)
         finally:
             self.exec_as_agent = original_exec_as_agent
 

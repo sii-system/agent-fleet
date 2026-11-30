@@ -708,7 +708,7 @@ def _patch_claude_code_realtime_hooks() -> None:
             ),
         )
 
-    async def patched_run(self, instruction, environment, context):  # type: ignore[no-untyped-def]
+    async def patched_run(self, instruction, environment, context, *, prompt_on_stdin=True):
         extra_env = getattr(self, "_extra_env", None)
         hook_enabled = _hook_enabled(extra_env)
 
@@ -729,7 +729,8 @@ def _patch_claude_code_realtime_hooks() -> None:
                 # Harbor 0.18 has already rendered and shell-quoted the prompt.
                 # Stage it in a separate exec so the launcher shell also has clean argv.
                 output = " 2>&1 </dev/null | tee /logs/agent/claude-code.txt"
-                if command.endswith(output):
+                # Active fusion launchers consume Harbor's positional prompt themselves.
+                if prompt_on_stdin and command.endswith(output):
                     flags = _self.build_cli_flags()
                     launch = f"{cli} {flags}" if flags else cli
                     before, marker, prompt = command.removesuffix(output).partition(launch + " --print -- ")

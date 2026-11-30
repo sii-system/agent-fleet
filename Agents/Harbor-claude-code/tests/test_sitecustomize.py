@@ -23,11 +23,11 @@ SCRIPT = SCRIPT_DIR / "sitecustomize.py"
 HARBOR_RUNTIME_DIR = SCRIPT_DIR.parent / "utils" / "common" / "Harbor"
 
 
-def load_module():
+def load_module(script=SCRIPT):
     import_paths = [str(SCRIPT_DIR), str(HARBOR_RUNTIME_DIR)]
     sys.path[:0] = import_paths
     try:
-        spec = importlib.util.spec_from_file_location("claude_sitecustomize_test", SCRIPT)
+        spec = importlib.util.spec_from_file_location("claude_sitecustomize_test", script)
         assert spec and spec.loader
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
@@ -38,6 +38,51 @@ def load_module():
 
 
 class ClaudeCommandPatchTest(unittest.TestCase):
+    def test_fusion_launchers_receive_the_harbor_command_when_enabled(self) -> None:
+        cases = (
+            ("mimo-code", {"MIMO_ROUTER_ENABLED": "1"}, "--pipeline mimo_max"),
+            ("openrouter", {"OPENROUTER_ENABLED": "1"}, "--pipeline openrouter_fusion"),
+            ("", {"HARBOR_CLAUDE_CODE_AGENTS_JSON": '{"helper":{}}'}, "--agents"),
+        )
+        for directory, enabled_env, marker in cases:
+            with self.subTest(overlay=directory or "model-fusion"):
+                class ClaudeCode:
+                    install = exec_as_root = populate_context_post_run = mock.AsyncMock()
+                    logger = mock.Mock()
+
+                    def build_cli_flags(self):
+                        return "--verbose"
+
+                    async def run(self, instruction, environment, context):
+                        return await self.exec_as_agent(
+                            environment, "claude --verbose --output-format=stream-json "
+                            f"{self.build_cli_flags()} --print -- {shlex.quote(instruction)}"
+                            " 2>&1 </dev/null | tee /logs/agent/claude-code.txt",
+                        )
+
+                harbor = types.SimpleNamespace(ClaudeCode=ClaudeCode)
+                with mock.patch.dict(sys.modules, {"harbor.agents.installed.claude_code": harbor}):
+                    load_module(HARBOR_RUNTIME_DIR / "model-fusion" / directory / "sitecustomize.py")
+                agent = ClaudeCode()
+                agent.exec_as_agent = mock.AsyncMock(return_value=types.SimpleNamespace(stdout="1 1"))
+                env = mock.AsyncMock()
+                agent._extra_env = enabled_env
+                agent._resolved_flags = {} if directory else {"append_system_prompt": "system prompt"}
+                asyncio.run(agent.run("trial instruction", env, None))
+                launch = agent.exec_as_agent.call_args.args[1]
+                self.assertIn(marker, launch)
+                self.assertIn(" --print -- ", launch)
+                if not directory:
+                    self.assertIn("--append-system-prompt-file ", launch)
+                    self.assertIn("claude-wrapper-exit.log", launch)
+
+                agent._extra_env = {}
+                agent._resolved_flags = {}
+                asyncio.run(agent.run("trial instruction", env, None))
+                launch = agent.exec_as_agent.call_args.kwargs["command"]
+                self.assertIn("--print 2>&1 | tee", launch)
+                self.assertNotIn("trial instruction", launch)
+
     def test_opik_hook_receives_harbor_trial_identity(self) -> None:
         module = load_module()
         captured_env: list[dict[str, str] | None] = []
