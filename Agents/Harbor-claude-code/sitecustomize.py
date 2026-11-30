@@ -33,6 +33,7 @@ import shlex
 import sys
 from pathlib import Path
 from types import MethodType
+from uuid import uuid4
 
 HARBOR_RUNTIME_DIR = (
     Path(__file__).resolve().parents[1] / "utils" / "common" / "Harbor"
@@ -721,21 +722,34 @@ def _patch_claude_code_realtime_hooks() -> None:
             cwd=None,
             timeout_sec=None,
         ):
-            # This compatibility fix is independent of Opik and must always
-            # run, including when external tracing is disabled.
-            patched_command = _fix_unquoted_append_system_prompt(command)
-            if "claude --verbose --output-format=stream-json" in patched_command:
+            patched_command = command
+            cli = "claude --verbose --output-format=stream-json"
+            if cli in command:
+                setup = []
+                # Harbor 0.18 has already rendered and shell-quoted the prompt.
+                # Stage it in a separate exec so the launcher shell also has clean argv.
+                output = " 2>&1 </dev/null | tee /logs/agent/claude-code.txt"
+                if command.endswith(output):
+                    flags = _self.build_cli_flags()
+                    launch = f"{cli} {flags}" if flags else cli
+                    before, marker, prompt = command.removesuffix(output).partition(launch + " --print -- ")
+                    if not marker:
+                        raise ValueError("Unexpected Harbor Claude Code launch command")
+                    path = f'"$CLAUDE_CONFIG_DIR/.fleet-prompt-{uuid4().hex}"'
+                    setup.append(f"(umask 077; set -C; printf %s {prompt} > {path})")
+                    patched_command = (
+                        f"{before}exec 0<{path} && rm -- {path} && "
+                        f"{launch} --print 2>&1 | tee /logs/agent/claude-code.txt"
+                    )
+                patched_command = _fix_unquoted_append_system_prompt(patched_command)
                 web_mcp_path = (extra_env or {}).get("CC_WEB_MCP_PATH", "").strip()
-                prefix = 'export PATH="$HOME/.local/bin:$PATH"; '
                 if web_mcp_path:
                     config_json = shlex.quote(_build_web_mcp_config(
                         web_mcp_path, instruction
                     ))
                     config_path = "$HOME/.claude/web-mcp.json"
-                    prefix = (
-                        "mkdir -p \"$HOME/.claude\"; "
-                        f"printf '%s\\n' {config_json} > \"{config_path}\"; "
-                        + prefix
+                    setup.append(
+                        f'mkdir -p "$HOME/.claude" && printf "%s\\n" {config_json} > "{config_path}"'
                     )
                     patched_command = patched_command.replace(
                         "claude --verbose",
@@ -745,7 +759,11 @@ def _patch_claude_code_realtime_hooks() -> None:
                         "--verbose",
                         1,
                     )
-                patched_command = f"{prefix}{patched_command}"
+                if setup:
+                    await original_exec_as_agent(
+                        environment, " && ".join(setup), env=env, cwd=cwd, timeout_sec=timeout_sec,
+                    )
+                patched_command = f'export PATH="$HOME/.local/bin:$PATH"; {patched_command}'
                 if hook_enabled:
                     # Harbor assigns this after constructing the agent, so it
                     # cannot be supplied by the launcher as static --ae data.
@@ -762,7 +780,6 @@ def _patch_claude_code_realtime_hooks() -> None:
                             "HARBOR_TRIAL_ID",
                             agent_session_id[: -len(trial_suffix)],
                         )
-            if "claude --verbose --output-format=stream-json" in command:
                 return await exec_logged_agent(
                     _self, environment, patched_command,
                     executor=original_exec_as_agent, env=env, cwd=cwd,

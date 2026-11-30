@@ -130,11 +130,14 @@ class ClaudeCommandPatchTest(unittest.TestCase):
             async def install(self, environment):
                 return None
 
+            def build_cli_flags(self):
+                return "--append-system-prompt Use English only for all reasoning. --permission-mode=bypassPermissions"
+
             async def run(self, instruction, environment, context):
+                rendered = "Template prefix: " + instruction
                 command = (
-                    "claude --verbose --output-format=stream-json "
-                    "--append-system-prompt Use English only for all reasoning. "
-                    "--permission-mode=bypassPermissions --print -- 'real task'"
+                    f"claude --verbose --output-format=stream-json {self.build_cli_flags()} "
+                    f"--print -- {shlex.quote(rendered)} 2>&1 </dev/null | tee /logs/agent/claude-code.txt"
                 )
                 return await self.exec_as_agent(environment, command)
 
@@ -158,14 +161,24 @@ class ClaudeCommandPatchTest(unittest.TestCase):
             module._patch_claude_code_realtime_hooks()
             agent = FakeClaudeCode()
             agent._extra_env = {"CC_OPIK_ENABLE_HOOK": "false"}
-            asyncio.run(agent.run("real task", object(), object()))
+            instruction = "line one: ' --print -- ' $HOME $(false)\n第二行\n"
+            asyncio.run(agent.run(instruction, object(), object()))
 
-        self.assertEqual(len(captured), 1)
-        self.assertIn('export PATH="$HOME/.local/bin:$PATH";', captured[0])
-        argv = shlex.split(captured[0])
-        prompt_index = argv.index("--append-system-prompt")
-        self.assertEqual(argv[prompt_index + 1], "Use English only for all reasoning.")
-        self.assertEqual(argv[-1], "real task")
+        stage, launch = captured
+        self.assertNotIn("line one", launch)
+        argv = shlex.split(launch)
+        self.assertEqual(argv[argv.index("--append-system-prompt") + 1], "Use English only for all reasoning.")
+        with tempfile.TemporaryDirectory() as tmp:
+            env = {**os.environ, "CLAUDE_CONFIG_DIR": tmp}
+            subprocess.run(["sh", "-ec", stage], env=env, check=True)
+            prompt_file, = Path(tmp).iterdir()
+            self.assertEqual(prompt_file.stat().st_mode & 0o777, 0o600)
+            # Exercise the actual stdin redirect and tee, using cat as the Claude stand-in.
+            log = Path(tmp) / "cli.log"
+            launch = launch.replace("/logs/agent/claude-code.txt", shlex.quote(str(log)))
+            subprocess.run(["sh", "-ec", "claude() { cat; }; " + launch], env=env, capture_output=True, check=True)
+            self.assertEqual(log.read_bytes(), ("Template prefix: " + instruction).encode())
+            self.assertFalse(prompt_file.exists())
 
     def test_external_web_mcp_is_loaded_for_claude(self) -> None:
         module = load_module()
@@ -175,11 +188,14 @@ class ClaudeCommandPatchTest(unittest.TestCase):
             async def install(self, environment):
                 return None
 
+            def build_cli_flags(self):
+                return "--permission-mode=bypassPermissions"
+
             async def run(self, instruction, environment, context):
                 return await self.exec_as_agent(
                     environment,
                     "claude --verbose --output-format=stream-json "
-                    "--permission-mode=bypassPermissions --print -- 'task'",
+                    f"{self.build_cli_flags()} --print -- {shlex.quote(instruction)} 2>&1 </dev/null | tee /logs/agent/claude-code.txt",
                 )
 
             async def exec_as_agent(
@@ -205,12 +221,13 @@ class ClaudeCommandPatchTest(unittest.TestCase):
             }
             asyncio.run(agent.run("task", object(), object()))
 
-        self.assertEqual(len(captured), 1)
-        self.assertIn('> "$HOME/.claude/web-mcp.json"', captured[0])
-        self.assertIn('"command": "python3"', captured[0])
-        self.assertIn('"args": ["/opt/agent-fleet/exa_web_mcp.py"]', captured[0])
-        self.assertIn('"WEB_MCP_INSTRUCTION": "task"', captured[0])
-        argv = shlex.split(captured[0].split("; ")[-1])
+        setup, launch = captured
+        self.assertIn('> "$HOME/.claude/web-mcp.json"', setup)
+        self.assertIn('"command": "python3"', setup)
+        self.assertIn('"args": ["/opt/agent-fleet/exa_web_mcp.py"]', setup)
+        self.assertIn('"WEB_MCP_INSTRUCTION": "task"', setup)
+        self.assertNotIn("task", launch)
+        argv = shlex.split(launch.split("; ")[-1])
         self.assertIn("--strict-mcp-config", argv)
         self.assertEqual(argv[argv.index("--mcp-config") + 1], "$HOME/.claude/web-mcp.json")
         self.assertEqual(
