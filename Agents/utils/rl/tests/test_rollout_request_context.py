@@ -90,6 +90,15 @@ class RolloutRequestContextTest(unittest.TestCase):
                     exception_type,
                 )
 
+    def test_phase_timeout_options(self) -> None:
+        self.assertEqual(MODULE._worker_options({}), {})
+        options = {"agent_timeout_sec": 1800, "build_timeout_sec": 1200}
+        self.assertEqual(MODULE._worker_options(options), options)
+        for key in options:
+            for invalid in (0, -1, True, "1200"):
+                with self.subTest(key=key, invalid=invalid), self.assertRaises(ValueError):
+                    MODULE._worker_options({key: invalid})
+
     def test_invalid_timeout_is_rejected_before_enqueue(self) -> None:
         body = json.dumps({"request_timeout": "not-a-number"}).encode("utf-8")
         handler = self._handler(body)

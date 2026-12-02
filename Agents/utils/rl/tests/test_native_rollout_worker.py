@@ -115,6 +115,36 @@ class NativeRolloutTest(unittest.TestCase):
                 if code == 0:
                     self.assertEqual(result.stdout.strip(), f"{mode}|128|7|2" if mode == "async" else "sync|128||4")
 
+    def test_fixed_phase_timeouts_ignore_task_defaults_and_global_multiplier(self):
+        from types import SimpleNamespace
+        from harbor.trial.trial import Trial
+
+        sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "common/Harbor"))
+        from native_rollout_worker import RolloutTrialQueue
+        from trial_timeouts import install_process_timeouts
+
+        self.template.timeout_multiplier = 2
+        for native in (False, True):
+            for default in (360, 3000):
+                options = {"build_timeout_sec": 1200, "agent_timeout_sec": 1800}
+                config = configure_trial(self.template, self.request() | (options if native else {}), Path("/trials"))
+                from harbor.trial.single_step import SingleStepTrial
+                trial = object.__new__(SingleStepTrial)
+                trial.config = config
+                trial.task = SimpleNamespace(config=SimpleNamespace(
+                    agent=SimpleNamespace(timeout_sec=default), verifier=SimpleNamespace(timeout_sec=500),
+                    environment=SimpleNamespace(build_timeout_sec=default)))
+                with patch.object(Trial, "_init_timeouts", Trial._init_timeouts):
+                    if not native:
+                        with patch.dict(os.environ, FLEET_TRIAL_AGENT_TIMEOUT_SEC="1800", FLEET_TRIAL_BUILD_TIMEOUT_SEC="1200"):
+                            install_process_timeouts()
+                    trial._init_timeouts()
+                    if native:
+                        RolloutTrialQueue(n_concurrent=1)._setup_hooks(trial)
+                self.assertEqual((trial._environment_build_timeout_sec, trial._agent_timeout_sec), (1200, 1800))
+                self.assertEqual(trial._verifier_timeout_sec, 1000)
+        self.assertIsNone(self.template.agent.override_timeout_sec)
+
     def test_isolated_model_session_and_original_config(self):
         before = self.template.model_dump_json()
         first = configure_trial(self.template, self.request(), Path("/trials"))
@@ -164,7 +194,7 @@ class NativeRolloutTest(unittest.TestCase):
 
             (root / "pending").mkdir()
             (root / "pending/one.json").write_text(json.dumps(self.request()))
-            with patch("native_rollout_worker.TrialQueue", Queue):
+            with patch("native_rollout_worker.RolloutTrialQueue", Queue):
                 worker = asyncio.create_task(serve(self.template, root, root / "trials", 1))
                 try:
                     output = root / "results/one.json"
@@ -209,7 +239,7 @@ class NativeRolloutTest(unittest.TestCase):
             (root / "pending").mkdir()
             for index in range(5):
                 (root / "pending" / f"{index}.json").write_text(json.dumps(self.request(str(index))))
-            with patch("native_rollout_worker.TrialQueue", Queue):
+            with patch("native_rollout_worker.RolloutTrialQueue", Queue):
                 worker = asyncio.create_task(serve(self.template, root, root / "trials", 2))
                 try:
                     for _ in range(100):

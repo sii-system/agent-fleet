@@ -22,3 +22,7 @@ if environment_type == "qz" and os.environ.get(
     from qz_task_instruction import patch_harbor_task_instruction
 
     patch_harbor_task_instruction()
+
+from trial_timeouts import install_process_timeouts
+
+install_process_timeouts()

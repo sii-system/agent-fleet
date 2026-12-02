@@ -309,6 +309,8 @@ while true; do
     export HARBOR_MODEL_INFO="${model_info:-${RL_MODEL_INFO:-${HARBOR_MODEL_INFO:-}}}"
     export HARBOR_CLAUDE_CODE_MAX_OUTPUT_TOKENS="${claude_max_output_tokens:-${RL_CLAUDE_CODE_MAX_OUTPUT_TOKENS:-${HARBOR_CLAUDE_CODE_MAX_OUTPUT_TOKENS:-}}}"
     export HARBOR_AK_MAX_TURNS="${max_turns:-${RL_MAX_TURNS:-${HARBOR_AK_MAX_TURNS:-}}}"
+    export FLEET_TRIAL_AGENT_TIMEOUT_SEC="$(json_get "$request_file" agent_timeout_sec)"
+    export FLEET_TRIAL_BUILD_TIMEOUT_SEC="$(json_get "$request_file" build_timeout_sec)"
     export HARBOR_AGENT_TIMEOUT_MULTIPLIER="${agent_timeout_multiplier:-${RL_AGENT_TIMEOUT_MULTIPLIER:-${HARBOR_AGENT_TIMEOUT_MULTIPLIER:-}}}"
     if [[ "$RL_AGENT" == "claude-code" ]]; then
       export HARBOR_AK_COLLECT_ROLLOUT_DETAILS="${collect_rollout_details:-${RL_COLLECT_ROLLOUT_DETAILS:-${HARBOR_AK_COLLECT_ROLLOUT_DETAILS:-}}}"

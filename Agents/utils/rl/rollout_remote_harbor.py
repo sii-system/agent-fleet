@@ -468,11 +468,18 @@ def _worker_options(request: dict[str, Any]) -> dict[str, Any]:
         "collect_rollout_details": ("collect_rollout_details", "trial_config.agent.kwargs.collect_rollout_details"),
         "enable_summarize": ("enable_summarize", "trial_config.agent.kwargs.enable_summarize"),
     }
-    return {
+    options = {
         key: value
         for key, paths in option_paths.items()
         if (value := _allowed_request_value(request, *paths)) != ""
     }
+    for key in ("build_timeout_sec", "agent_timeout_sec"):
+        if key in request:
+            seconds = request[key]
+            if type(seconds) is not int or seconds <= 0:
+                raise ValueError(f"{key} must be a positive integer")
+            options[key] = seconds
+    return options
 
 
 def list_dataset_tasks(
@@ -514,6 +521,7 @@ def _enqueue_request(request: dict[str, Any]) -> tuple[str, Path]:
     request_id = _validated_request_id(request.get("request_id"))
     request_file_id = _storage_id(request_id, prefix="request")
     session_id = request.get("session_id") or uuid4().hex
+    options = _worker_options(request)
     task_path = resolve_task_path(request)
     dataset_root = _dataset_root(request.get("dataset_name"), request.get("dataset_root"))
     dataset_name = request.get("dataset_name") or DEFAULT_DATASET_NAME
@@ -554,7 +562,7 @@ def _enqueue_request(request: dict[str, Any]) -> tuple[str, Path]:
         "zellij_session": zellij_session,
         "created_at": _now(),
     }
-    payload.update(_worker_options(request))
+    payload.update(options)
     pending_dir.mkdir(parents=True, exist_ok=True)
     results_dir.mkdir(parents=True, exist_ok=True)
     active_dir.mkdir(parents=True, exist_ok=True)
