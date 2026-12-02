@@ -17,6 +17,11 @@ from uuid import NAMESPACE_URL, uuid5
 from harbor.models.job.config import RetryConfig
 from harbor.models.trial.config import TrialConfig
 from harbor.trial.queue import TrialQueue
+from rollout_continuity import (
+    build_continuity_headers,
+    check_admission_open,
+    continuity_enabled,
+)
 from rollout_worker_utils import (
     build_llm_kwargs,
     build_request_headers,
@@ -47,7 +52,10 @@ def configure_trial(template: TrialConfig, request: dict, trials_dir: Path) -> T
     for key in ("ANTHROPIC_MODEL", "ANTHROPIC_DEFAULT_OPUS_MODEL", "ANTHROPIC_DEFAULT_SONNET_MODEL",
                 "ANTHROPIC_DEFAULT_HAIKU_MODEL", "CLAUDE_CODE_SUBAGENT_MODEL"):
         env[key] = model
-    headers = build_request_headers(os.environ.get("MODEL_REQUEST_CONFIG_JSON", ""), request["session_id"])
+    headers = build_continuity_headers(
+        request,
+        build_request_headers(os.environ.get("MODEL_REQUEST_CONFIG_JSON", ""), request["session_id"]),
+    )
     env["ANTHROPIC_CUSTOM_HEADERS"] = render_header_lines(env.get("ANTHROPIC_CUSTOM_HEADERS", ""), headers)
     kwargs = agent["kwargs"]
     if request.get("api_base"):
@@ -119,12 +127,22 @@ async def serve(template: TrialConfig, root: Path, trials: Path, limit: int) -> 
                 if task.done():
                     tasks.remove(task)
                     task.result()
-            for path in pending.glob("*.json"):
-                if len(tasks) >= limit:
-                    break
-                target = active / path.name
-                path.rename(target)
-                tasks.add(asyncio.create_task(run(target)))
+            admit_open = True
+            if continuity_enabled():
+                try:
+                    admit_open, phase = await asyncio.to_thread(check_admission_open)
+                    if not admit_open:
+                        LOG.debug("deferring pending admission while continuity authority is %s", phase)
+                except Exception:  # noqa: BLE001 - fail closed on transient control-plane errors
+                    LOG.warning("continuity status check failed; deferring pending admission", exc_info=True)
+                    admit_open = False
+            if admit_open:
+                for path in pending.glob("*.json"):
+                    if len(tasks) >= limit:
+                        break
+                    target = active / path.name
+                    path.rename(target)
+                    tasks.add(asyncio.create_task(run(target)))
             try:
                 await asyncio.wait_for(stopping.wait(), timeout=0.5)
             except asyncio.TimeoutError:

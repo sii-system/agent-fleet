@@ -14,6 +14,7 @@ import os
 import re
 import signal
 import subprocess
+import sys
 import threading
 import time
 from datetime import datetime, timezone
@@ -26,6 +27,17 @@ from urllib.parse import parse_qs, urlparse
 from uuid import uuid4
 
 SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+from rollout_continuity import (  # noqa: E402
+    ActiveBudget,
+    RolloutQuiescingError,
+    check_admission_open,
+    continuity_enabled,
+    fetch_continuity_state,
+    validate_continuity_options,
+)
 DEFAULT_DATASET_NAME = os.environ.get("RL_DATASET_NAME", "seta")
 DEFAULT_DATASET_ROOT = Path(os.environ.get("RL_DATASET_ROOT", "/workspace/seta-env/Harbor-Dataset"))
 DEFAULT_MODEL_NAME = os.environ.get("RL_MODEL_NAME", "minimax2.7")
@@ -468,11 +480,28 @@ def _worker_options(request: dict[str, Any]) -> dict[str, Any]:
         "collect_rollout_details": ("collect_rollout_details", "trial_config.agent.kwargs.collect_rollout_details"),
         "enable_summarize": ("enable_summarize", "trial_config.agent.kwargs.enable_summarize"),
     }
-    return {
+    options = {
         key: value
         for key, paths in option_paths.items()
         if (value := _allowed_request_value(request, *paths)) != ""
     }
+    continuity_paths = {
+        "continuity_job_id": ("continuity_job_id", "metadata.continuity_job_id"),
+        "policy_checkpoint_digest": (
+            "policy_checkpoint_digest",
+            "metadata.policy_checkpoint_digest",
+        ),
+        "agent_incarnation": ("agent_incarnation", "metadata.agent_incarnation"),
+        "pause_mode": ("pause_mode", "metadata.pause_mode"),
+    }
+    raw_continuity = {
+        key: value
+        for key, paths in continuity_paths.items()
+        if (value := _allowed_request_value(request, *paths)) != ""
+    }
+    if raw_continuity:
+        options.update(validate_continuity_options(raw_continuity))
+    return options
 
 
 def list_dataset_tasks(
@@ -511,6 +540,9 @@ def resolve_task_path(request: dict[str, Any]) -> Path:
 def _enqueue_request(request: dict[str, Any]) -> tuple[str, Path]:
     _reject_e2b_credentials(request)
     _reject_model_credentials(request)
+    admitted, phase = check_admission_open()
+    if not admitted:
+        raise RolloutQuiescingError(phase)
     request_id = _validated_request_id(request.get("request_id"))
     request_file_id = _storage_id(request_id, prefix="request")
     session_id = request.get("session_id") or uuid4().hex
@@ -582,8 +614,9 @@ def _enqueue_request(request: dict[str, Any]) -> tuple[str, Path]:
 
 
 def _wait_result(result_path: Path, timeout: float) -> dict[str, Any]:
+    budget = ActiveBudget(fetch_continuity_state, timeout) if continuity_enabled() else None
     deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
+    while (budget.remaining() > 0) if budget is not None else (time.monotonic() < deadline):
         if result_path.exists():
             return json.loads(result_path.read_text(encoding="utf-8"))
         time.sleep(0.5)
@@ -597,11 +630,19 @@ class RolloutHTTPServer(ThreadingHTTPServer):
 class Handler(BaseHTTPRequestHandler):
     server_version = "agent-fleet-rl-rollout/0.2"
 
-    def _send_json(self, status: int, payload: dict[str, Any]) -> None:
+    def _send_json(
+        self,
+        status: int,
+        payload: dict[str, Any],
+        *,
+        extra_headers: dict[str, str] | None = None,
+    ) -> None:
         body = json.dumps(payload, ensure_ascii=True).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
+        for name, value in (extra_headers or {}).items():
+            self.send_header(name, value)
         self.end_headers()
         self.wfile.write(body)
 
@@ -724,6 +765,21 @@ class Handler(BaseHTTPRequestHandler):
                 "duration_sec": round(time.monotonic() - started, 3),
             })
             self._send_json(HTTPStatus.OK, result)
+        except RolloutQuiescingError as exc:
+            detail = {"exception_type": type(exc).__name__, "exception_message": str(exc)}
+            _append_trace({
+                "event": "quiesced",
+                "timestamp": _now(),
+                "request_id": request_id,
+                "task_id": request.get("task_id") or request.get("task_path") or "<unknown>",
+                "duration_sec": round(time.monotonic() - started, 3),
+                "exception_info": detail,
+            })
+            self._send_json(
+                HTTPStatus.SERVICE_UNAVAILABLE,
+                {"detail": detail},
+                extra_headers={"Retry-After": str(exc.retry_after)},
+            )
         except ValueError as exc:
             self._send_failure(
                 HTTPStatus.BAD_REQUEST,
