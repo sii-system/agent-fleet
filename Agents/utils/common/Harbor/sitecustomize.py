@@ -22,3 +22,8 @@ if environment_type == "qz" and os.environ.get(
     from qz_task_instruction import patch_harbor_task_instruction
 
     patch_harbor_task_instruction()
+
+if os.environ.get("RL_TRIAL_AGENT_TIMEOUT_SEC") or os.environ.get("RL_TRIAL_BUILD_TIMEOUT_SEC"):
+    from trial_timeouts import install_process_timeouts
+
+    install_process_timeouts()

@@ -27,6 +27,18 @@ from rollout_worker_utils import (
 LOG = logging.getLogger(__name__)
 
 
+class RolloutTrialConfig(TrialConfig):
+    build_timeout_sec: int | None = None
+
+
+class RolloutTrialQueue(TrialQueue):
+    def _setup_hooks(self, trial):
+        from trial_timeouts import apply_build_timeout
+
+        super()._setup_hooks(trial)
+        apply_build_timeout(trial, trial.config.build_timeout_sec)
+
+
 def configure_trial(template: TrialConfig, request: dict, trials_dir: Path) -> TrialConfig:
     """Keep the prepared runtime/verifier; isolate task and model settings."""
     if template.agent.name != "claude-code" or request["environment_type"] != "opensandbox":
@@ -74,11 +86,16 @@ def configure_trial(template: TrialConfig, request: dict, trials_dir: Path) -> T
         data["agent_timeout_multiplier"] = float(request["agent_timeout_multiplier"])
     if "force_build" in request:
         data["environment"]["force_build"] = str(request["force_build"]).lower() in {"1", "true", "yes", "on"}
-    return TrialConfig.model_validate(data)
+    config = RolloutTrialConfig.model_validate(dict(data, build_timeout_sec=request.get("build_timeout_sec")))
+    if "agent_timeout_sec" in request:
+        from trial_timeouts import set_agent_timeout
+
+        set_agent_timeout(config, request["agent_timeout_sec"])
+    return config
 
 
 async def serve(template: TrialConfig, root: Path, trials: Path, limit: int) -> None:
-    queue = TrialQueue(n_concurrent=limit, retry_config=RetryConfig(max_retries=0))
+    queue = RolloutTrialQueue(n_concurrent=limit, retry_config=RetryConfig(max_retries=0))
     pending, active, results = (root / name for name in ("pending", "active", "results"))
     for directory in (pending, active, results, trials):
         directory.mkdir(parents=True, exist_ok=True)

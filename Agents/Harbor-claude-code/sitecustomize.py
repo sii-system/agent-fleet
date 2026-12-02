@@ -936,3 +936,8 @@ if (
     patch_harbor_task_instruction()
 _patch_claude_code_realtime_hooks()
 _patch_claude_code_fallback()
+
+if os.environ.get("RL_TRIAL_AGENT_TIMEOUT_SEC") or os.environ.get("RL_TRIAL_BUILD_TIMEOUT_SEC"):
+    from trial_timeouts import install_process_timeouts
+
+    install_process_timeouts()
