@@ -20,8 +20,8 @@ def apply_build_timeout(trial, seconds):
 
 def install_process_timeouts():
     """Apply budgets in a subprocess worker, where Harbor CLI constructs the trial."""
-    build = os.environ.get("FLEET_TRIAL_BUILD_TIMEOUT_SEC")
-    agent = os.environ.get("FLEET_TRIAL_AGENT_TIMEOUT_SEC")
+    build = os.environ.get("RL_TRIAL_BUILD_TIMEOUT_SEC")
+    agent = os.environ.get("RL_TRIAL_AGENT_TIMEOUT_SEC")
     if not (build or agent):
         return
 

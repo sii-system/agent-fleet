@@ -119,7 +119,6 @@ class NativeRolloutTest(unittest.TestCase):
         from types import SimpleNamespace
         from harbor.trial.trial import Trial
 
-        sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "common/Harbor"))
         from native_rollout_worker import RolloutTrialQueue
         from trial_timeouts import install_process_timeouts
 
@@ -136,7 +135,7 @@ class NativeRolloutTest(unittest.TestCase):
                     environment=SimpleNamespace(build_timeout_sec=default)))
                 with patch.object(Trial, "_init_timeouts", Trial._init_timeouts):
                     if not native:
-                        with patch.dict(os.environ, FLEET_TRIAL_AGENT_TIMEOUT_SEC="1800", FLEET_TRIAL_BUILD_TIMEOUT_SEC="1200"):
+                        with patch.dict(os.environ, RL_TRIAL_AGENT_TIMEOUT_SEC="1800", RL_TRIAL_BUILD_TIMEOUT_SEC="1200"):
                             install_process_timeouts()
                     trial._init_timeouts()
                     if native:
