@@ -117,8 +117,8 @@ class NativeRolloutTest(unittest.TestCase):
 
     def test_fixed_phase_timeouts_ignore_task_defaults_and_global_multiplier(self):
         from types import SimpleNamespace
-        from harbor.trial.trial import Trial
 
+        from harbor.trial.trial import Trial
         from native_rollout_worker import RolloutTrialQueue
         from trial_timeouts import install_process_timeouts
 
