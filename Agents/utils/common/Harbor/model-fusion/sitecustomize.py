@@ -368,7 +368,7 @@ def _patch_model_fusion_run() -> None:
 
             self.exec_as_agent = MethodType(exec_as_agent_with_fusion, self)
             try:
-                return await original_run(self, instruction, environment, context)
+                return await original_run(self, instruction, environment, context, prompt_on_stdin=False)
             finally:
                 self.exec_as_agent = original_exec_as_agent
         finally:
