@@ -51,6 +51,20 @@ cache validation, manifest consumers, and recovery after moving machines.
 See [Build engine](build_engine/README.md) for build inputs, rendering
 strategies, and the BuildKit frontend.
 
+For consumers that must never build, use `--require-prebuilt` or
+`HARBOR_TASK_IMAGE_REQUIRE_PREBUILT=1`. The manager resolves and validates the
+remote content-derived tag, writes the immutable Bundle, and fails with an
+image-sync instruction when the repository is empty. This mode needs Registry
+access and Skopeo, but not Docker or Buildx.
+
+`HARBOR_TASK_IMAGE_REGISTRY_TYPE=runfield` selects Runfield's authenticated
+`/api/artifacts` catalog instead of Harbor's `/api/v2.0` artifact endpoint.
+For the internal Runfield HTTP endpoint, set `YICLOUD_HARBOR_TLS_VERIFY=0`.
+The scheduled workflow uses the `terminal-bench21` project and reads its Registry
+credentials from the same Actions secrets as the Controller. The manual
+`harbor-terminalbench-images.yml` workflow builds missing images on bare metal.
+OCI login, copy, and inspection continue to use the standard Distribution API.
+
 ## Task CLI
 
 Integration calls the CLI directly:

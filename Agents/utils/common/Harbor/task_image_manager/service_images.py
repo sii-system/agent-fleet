@@ -207,6 +207,11 @@ def prepare_service_image(
                 "config": publisher.inspect_config(existing["digest_ref"]),
                 "config_resolved": True,
             }
+        if getattr(args, "require_prebuilt", False):
+            raise RuntimeError(
+                "required prebuilt task image is missing from "
+                f"{target.repository!r}; run the task image sync workflow"
+            )
         # An empty task repository requires the original build/push flow.
         publisher.username, publisher.password = registry_credentials(
             args.docker_config, args.registry

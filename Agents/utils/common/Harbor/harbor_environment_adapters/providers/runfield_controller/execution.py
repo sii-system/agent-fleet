@@ -84,8 +84,10 @@ def _is_deferred_harbor_tree(path: str) -> bool:
     )
 
 
-def _cwd_targets_deferred_harbor_dir(cwd: str, workdir: str | None) -> bool:
+def _cwd_targets_deferred_harbor_dir(cwd: str | None, workdir: str | None) -> bool:
     """Return True when exec cwd resolves within deferred /logs or /artifacts."""
+    if not cwd:
+        return False
     if cwd.startswith("/"):
         return _is_deferred_harbor_tree(cwd)
     base = workdir or "/"
@@ -265,8 +267,8 @@ class RunfieldExecutionMixin:
         if path.startswith("/"):
             candidate = path
         else:
-            workdir = getattr(getattr(self, "task_env_config", None), "workdir", None) or "/"
-            if not workdir.startswith("/"):
+            workdir = getattr(getattr(self, "task_env_config", None), "workdir", None)
+            if not workdir or not workdir.startswith("/"):
                 return None
             candidate = workdir if path == "." else f"{workdir.rstrip('/')}/{path}"
         segments = [segment for segment in candidate.split("/") if segment]
@@ -475,7 +477,7 @@ class RunfieldExecutionMixin:
                 "Runfield backend only supports the root execution identity"
             )
         workdir = getattr(getattr(self, "task_env_config", None), "workdir", None)
-        effective_cwd = cwd or workdir or "/"
+        effective_cwd = cwd or workdir or None
         effective_env = self._merge_env(env)
         needs_dir_bootstrap = (
             getattr(self, "_harbor_dirs_prepared", True) is False
@@ -578,7 +580,7 @@ class RunfieldExecutionMixin:
         self,
         command: bytes,
         *,
-        cwd: str,
+        cwd: str | None,
         env: dict[str, str] | None,
         timeout_sec: float | None,
         close_on_timeout: bool = True,

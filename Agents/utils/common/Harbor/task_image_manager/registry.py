@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.error import HTTPError
-from urllib.parse import quote
+from urllib.parse import quote, urlencode
 from urllib.request import HTTPSHandler, ProxyHandler, Request, build_opener
 
 from .oci import DOCKER_MANIFEST, normalize_oci_image_config
@@ -341,10 +341,33 @@ class SkopeoPublisher:
 class RegistryClient:
     """Task-scoped read client; publishing is intentionally delegated to skopeo."""
 
-    def __init__(self, target: RegistryTarget, publisher: SkopeoPublisher) -> None:
+    def __init__(
+        self,
+        target: RegistryTarget,
+        publisher: SkopeoPublisher,
+        registry_type: str | None = None,
+    ) -> None:
         self.target = target
         self.publisher = publisher
+        self.registry_type = (
+            registry_type
+            or os.environ.get("HARBOR_TASK_IMAGE_REGISTRY_TYPE", "harbor")
+        ).strip().lower()
+        if self.registry_type not in {"harbor", "runfield"}:
+            raise ValueError(
+                "HARBOR_TASK_IMAGE_REGISTRY_TYPE must be harbor or runfield"
+            )
         self._artifacts: list[dict[str, object]] | None = None
+
+    def _catalog_request(self, url: str) -> str | Request:
+        if not self.publisher.username or not self.publisher.password:
+            return url
+        request = Request(url)
+        token = base64.b64encode(
+            f"{self.publisher.username}:{self.publisher.password}".encode()
+        ).decode("ascii")
+        request.add_unredirected_header("Authorization", f"Basic {token}")
+        return request
 
     def list_artifacts(self) -> list[dict[str, object]]:
         """List task artifacts using available credentials; only a missing repo is a miss."""
@@ -353,6 +376,8 @@ class RegistryClient:
             context.check_hostname = False
             context.verify_mode = ssl.CERT_NONE
         opener = build_opener(ProxyHandler({}), HTTPSHandler(context=context))
+        if self.registry_type == "runfield":
+            return self._list_runfield_artifacts(opener)
         url = (
             f"https://{self.target.registry}/api/v2.0/projects/"
             f"{quote(self.target.project, safe='')}/repositories/"
@@ -361,14 +386,7 @@ class RegistryClient:
         artifacts: list[dict[str, object]] = []
         page = 1
         while True:
-            request = f"{url}?page_size=100&with_tag=true&page={page}"
-            if self.publisher.username and self.publisher.password:
-                request = Request(request)
-                token = base64.b64encode(
-                    f"{self.publisher.username}:{self.publisher.password}".encode()
-                ).decode("ascii")
-                # Do not forward registry credentials on HTTP redirects.
-                request.add_unredirected_header("Authorization", f"Basic {token}")
+            request = self._catalog_request(f"{url}?page_size=100&with_tag=true&page={page}")
             try:
                 with opener.open(request, timeout=30) as response:
                     batch = json.load(response)
@@ -386,6 +404,69 @@ class RegistryClient:
             if len(batch) < 100:
                 return artifacts
             page += 1
+
+    def _list_runfield_artifacts(self, opener) -> list[dict[str, object]]:
+        """Translate Runfield's project catalog into the existing artifact shape."""
+        scheme = "https" if self.publisher.tls_verify else "http"
+        url = f"{scheme}://{self.target.registry}/api/artifacts"
+        artifacts: list[dict[str, object]] = []
+        offset = 0
+        while True:
+            query = urlencode({"project": self.target.project, "offset": offset})
+            request = self._catalog_request(f"{url}?{query}")
+            with opener.open(request, timeout=30) as response:
+                payload = json.load(response)
+            if not isinstance(payload, dict) or not isinstance(payload.get("items"), list):
+                raise TypeError(
+                    "Runfield artifact listing must return an items list"
+                )
+            for item in payload["items"]:
+                if not isinstance(item, dict):
+                    raise TypeError(
+                        "Runfield artifact listing contains an invalid item"
+                    )
+                if (
+                    item.get("repository") != self.target.repository
+                    or item.get("state") != "ready"
+                ):
+                    continue
+                updated = item.get("updated")
+                if type(updated) is not int:
+                    raise TypeError(
+                        "Runfield artifact listing returned an invalid update time"
+                    )
+                pushed = datetime.fromtimestamp(
+                    updated, tz=timezone.utc
+                ).isoformat()
+                tags = item.get("tags")
+                if not isinstance(tags, list) or not all(
+                    isinstance(tag, str) for tag in tags
+                ):
+                    raise TypeError(
+                        "Runfield artifact listing returned invalid tags"
+                    )
+                artifacts.append(
+                    {
+                        "digest": item.get("digest"),
+                        "manifest_media_type": DOCKER_MANIFEST,
+                        "push_time": pushed,
+                        "tags": [
+                            {"name": tag, "push_time": pushed} for tag in tags
+                        ],
+                    }
+                )
+            next_offset = payload.get("next_offset", 0)
+            if type(next_offset) is not int or next_offset < 0:
+                raise ValueError(
+                    "Runfield artifact listing returned an invalid next_offset"
+                )
+            if next_offset == 0:
+                return artifacts
+            if next_offset <= offset:
+                raise ValueError(
+                    "Runfield artifact listing did not advance next_offset"
+                )
+            offset = next_offset
 
     def latest_image(
         self, service: str, *, single_service: bool

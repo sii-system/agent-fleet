@@ -30,7 +30,7 @@ elif [[ "\${3:-}" == "PyYAML" ]]; then
 elif [[ "\${3:-}" == "s3cmd" ]]; then
   printf '%s\n' '2.4.0'
 elif [[ "\${3:-}" == "sii-runfield" ]]; then
-  printf '%s\n' '0.1.0'
+  printf '%s\n' '0.4.0'
 elif [[ "\${3:-}" == "toml" ]]; then
   printf '%s\n' '0.10.2'
 elif [[ "\${3:-}" == "e2b" ]]; then

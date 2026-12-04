@@ -29,7 +29,7 @@ HARBOR_DIR = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(HARBOR_DIR))
 
 
-def install_harbor_stubs() -> None:
+def harbor_stubs() -> dict[str, types.ModuleType]:
     harbor = types.ModuleType("harbor")
     environments = types.ModuleType("harbor.environments")
     base = types.ModuleType("harbor.environments.base")
@@ -61,30 +61,32 @@ def install_harbor_stubs() -> None:
     capabilities.EnvironmentCapabilities = Capability
     capabilities.EnvironmentResourceCapabilities = Capability
     definition.should_upload_environment_dir = lambda *_args, **_kwargs: False
-    sys.modules.update(
-        {
-            "harbor": harbor,
-            "harbor.environments": environments,
-            "harbor.environments.base": base,
-            "harbor.environments.capabilities": capabilities,
-            "harbor.environments.definition": definition,
-        }
+    return {
+        "harbor": harbor,
+        "harbor.environments": environments,
+        "harbor.environments.base": base,
+        "harbor.environments.capabilities": capabilities,
+        "harbor.environments.definition": definition,
+    }
+
+
+with patch.dict(sys.modules, harbor_stubs()):
+    adapter = importlib.import_module(
+        "harbor_environment_adapters.providers.runfield_controller.adapter"
+    )
+    client_mod = importlib.import_module(
+        "harbor_environment_adapters.providers.runfield_controller.client"
+    )
+    exec_mod = importlib.import_module(
+        "harbor_environment_adapters.providers.runfield_controller.execution"
+    )
+    transfer = importlib.import_module(
+        "harbor_environment_adapters.providers.runfield_controller.transfer"
     )
 
 
-install_harbor_stubs()
-adapter = importlib.import_module(
-    "harbor_environment_adapters.providers.runfield_controller.adapter"
-)
-client_mod = importlib.import_module(
-    "harbor_environment_adapters.providers.runfield_controller.client"
-)
-exec_mod = importlib.import_module(
-    "harbor_environment_adapters.providers.runfield_controller.execution"
-)
-transfer = importlib.import_module(
-    "harbor_environment_adapters.providers.runfield_controller.transfer"
-)
+def setUpModule() -> None:
+    unittest.enterModuleContext(patch.dict(sys.modules, harbor_stubs()))
 
 
 def make_stub_runfield_sdk():
@@ -226,7 +228,8 @@ def make_stub_runfield_sdk():
             allow_insecure_http: bool = False,
             timeout_seconds: float = 15.0,
             proxy_socket: str | None = None,
-            proxy_mode: str | None = None,
+            username: str = "",
+            password: str = "",
             proxy_binary: str | None = None,
             proxy_idle_timeout: str = "5m",
         ) -> None:
@@ -234,7 +237,7 @@ def make_stub_runfield_sdk():
             self.allow_insecure_http = allow_insecure_http
             self.timeout_seconds = timeout_seconds
             self.proxy_socket = proxy_socket
-            self.proxy_mode = proxy_mode
+            self.auth = (username, password)
             self.proxy_binary = proxy_binary
             self.proxy_idle_timeout = proxy_idle_timeout
             self.closed = False
@@ -326,7 +329,7 @@ class RunfieldClientPoolingAndSdkTests(unittest.IsolatedAsyncioTestCase):
                 {
                     "request_id": "req-alpha-001",
                     "image": "registry.example/tasks/a@sha256:" + "a" * 64,
-                    "resources": {"policy": "shared/v1"},
+                    "resources": {},
                     "lifecycle": {"ttl_seconds": 3600},
                 }
             )
@@ -334,7 +337,6 @@ class RunfieldClientPoolingAndSdkTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(rec2["sandbox_id"], rec1["sandbox_id"])
             self.assertEqual(len(created), 1)
             self.assertEqual(created[0].proxy_socket, "/tmp/runfield-test/proxy.sock")
-            self.assertEqual(created[0].proxy_mode, "uds")
             self.assertIn(rec1["sandbox_id"], c1._sandboxes)
             self.assertIs(c1._sandboxes, c2._sandboxes)
 
@@ -345,28 +347,12 @@ class RunfieldClientPoolingAndSdkTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(closed["state"], "closed")
             self.assertNotIn(rec1["sandbox_id"], c1._sandboxes)
 
-            # Direct mode ignores ambient RUNFIELD_CLIENT_PROXY_SOCKET env var,
-            # while RUNFIELD_CLIENT_PROXY_BIN separates shared pool entries.
-            with patch.dict(
-                os.environ,
-                {"RUNFIELD_CLIENT_PROXY_MODE": "direct"},
-                clear=False,
-            ):
-                c_direct = client_mod.RunfieldControllerClient("https://controller.example")
-                await c_direct.sandbox_status("sbx-direct")
-                self.assertEqual(len(created), 3)
-                self.assertIsNone(created[-1].proxy_socket)
-                self.assertEqual(created[-1].proxy_mode, "direct")
-
-            c_explicit_conflict = client_mod.RunfieldControllerClient(
-                "https://controller.example",
-                proxy_socket="/tmp/runfield-test/explicit.sock",
-                proxy_mode="direct",
-            )
-            self.assertEqual(
-                c_explicit_conflict._resolve_proxy_settings(),
-                ("/tmp/runfield-test/explicit.sock", "direct"),
-            )
+            # Pools with different credentials must not share sandbox handles.
+            with patch.dict(os.environ, {"RUNFIELD_USER": "example", "RUNFIELD_PASSWORD": "test-only"}):
+                authenticated = client_mod.RunfieldControllerClient("https://controller.example")
+                await authenticated.sandbox_status("sbx-authenticated")
+                self.assertEqual(created[-1].auth, ("example", "test-only"))
+                self.assertIsNot(c1._sandboxes, authenticated._sandboxes)
 
             with patch.dict(
                 os.environ,
@@ -385,7 +371,7 @@ class RunfieldClientPoolingAndSdkTests(unittest.IsolatedAsyncioTestCase):
                 {
                     "request_id": "req-err-001",
                     "image": "registry.example/tasks/a@sha256:" + "a" * 64,
-                    "resources": {"policy": "shared/v1"},
+                    "resources": {},
                     "lifecycle": {"ttl_seconds": 3600},
                 }
             )
@@ -449,7 +435,7 @@ class RunfieldClientPoolingAndSdkTests(unittest.IsolatedAsyncioTestCase):
                 {
                     "request_id": "req-err-002",
                     "image": "registry.example/tasks/a@sha256:" + "a" * 64,
-                    "resources": {"policy": "shared/v1"},
+                    "resources": {},
                     "lifecycle": {"ttl_seconds": 3600},
                 }
             )
@@ -558,7 +544,7 @@ class RunfieldClientPoolingAndSdkTests(unittest.IsolatedAsyncioTestCase):
                     {
                         "request_id": "req-partial-failed",
                         "image": "registry.example/tasks/a@sha256:" + "a" * 64,
-                        "resources": {"policy": "shared/v1"},
+                        "resources": {},
                         "lifecycle": {"ttl_seconds": 3600},
                     }
                 )
@@ -619,16 +605,23 @@ class RunfieldLifecycleTests(unittest.IsolatedAsyncioTestCase):
         instance._effective_cpus = None
         instance._effective_memory_mb = None
         instance._effective_storage_mb = None
-        instance._resource_request = lambda: {
-            "policy": "shared/v1",
-            "cpu_millicores": 0,
-            "memory_bytes": 0,
-            "pids_limit": 0,
-        }
         instance._validate_definition = lambda: None
         instance._upload_environment_dir_after_start = AsyncMock()
         instance._materialize_read_only_mounts = AsyncMock()
         return instance
+
+    async def test_exec_inherits_oci_workdir_for_tasks_without_override(self):
+        environment = self.environment()
+        environment._sandbox_id = "sbx-one"
+        environment.task_env_config.workdir = None
+        environment._client.create_execution.return_value = {
+            "execution_id": "exec-one", "state": "succeeded", "exit_code": 0,
+            "stdout": {"committed_bytes": 0, "truncated": False},
+            "stderr": {"committed_bytes": 0, "truncated": False},
+        }
+        await environment.exec("pwd")
+        self.assertNotIn("working_directory", environment._client.create_execution.await_args.args[1])
+        self.assertIsNone(environment._resolve_stat_probe_path("relative.txt"))
 
     async def test_start_waits_ready_defers_harbor_dirs_and_uses_stable_spec(self):
         environment = self.environment()
@@ -651,6 +644,8 @@ class RunfieldLifecycleTests(unittest.IsolatedAsyncioTestCase):
         )
         environment._client.upload_archive.assert_not_awaited()
         spec = environment._client.create_sandbox.await_args.args[0]
+        self.assertNotIn("working_directory", spec["process"])
+        self.assertNotIn("resources", spec)
         self.assertEqual(spec["process"]["user"], "root")
         self.assertEqual(spec["process"]["env"], {"A": "1"})
         self.assertEqual(
@@ -1785,16 +1780,7 @@ class RunfieldLifecycleTests(unittest.IsolatedAsyncioTestCase):
         with self.assertLogs("test-runfield", level="WARNING") as captured:
             adapter.RunfieldSandboxEnvironment._validate_definition(environment)
 
-        self.assertIn("does not enforce per-Sandbox resource limits", captured.output[0])
-        self.assertEqual(
-            adapter.RunfieldSandboxEnvironment._resource_request(environment),
-            {
-                "policy": "shared/v1",
-                "cpu_millicores": 0,
-                "memory_bytes": 0,
-                "pids_limit": 0,
-            },
-        )
+        self.assertIn("SDK default CPU and memory", captured.output[0])
 
         environment._mounts[0]["target"] = "/workspace"
         with self.assertRaisesRegex(ValueError, "Harbor-managed writable"):
@@ -2454,8 +2440,7 @@ class RunfieldRealSdkIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 {
                     "RUNFIELD_CONTROLLER_ENDPOINT": endpoint,
                     "RUNFIELD_CONTROLLER_ALLOW_INSECURE_HTTP": "1",
-                    "RUNFIELD_CLIENT_PROXY_SOCKET": "/tmp/ambient-socket-ignored-in-direct.sock",
-                    "RUNFIELD_CLIENT_PROXY_MODE": "direct",
+                    "RUNFIELD_CLIENT_PROXY_SOCKET": "",
                 },
                 clear=False,
             ):
@@ -2631,7 +2616,7 @@ class RunfieldRealSdkIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 {
                     "RUNFIELD_CONTROLLER_ENDPOINT": endpoint,
                     "RUNFIELD_CONTROLLER_ALLOW_INSECURE_HTTP": "1",
-                    "RUNFIELD_CLIENT_PROXY_MODE": "direct",
+                    "RUNFIELD_CLIENT_PROXY_SOCKET": "",
                 },
                 clear=False,
             ):

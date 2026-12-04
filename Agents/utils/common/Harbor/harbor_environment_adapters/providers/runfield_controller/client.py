@@ -1,7 +1,6 @@
 """Access Runfield Controller through the public sii-runfield async SDK.
 
-Infrastructure implementation details remain behind the Controller and optional
-client-host UDS accelerator proxy (sandbox-client-proxy). Importing this module
+The SDK reaches the Controller through its client-host UDS proxy. Importing this module
 or instantiating RunfieldControllerClient never imports runfield or opens
 sockets, keeping portable CI and preflight checks SDK-free.
 """
@@ -9,7 +8,6 @@ sockets, keeping portable CI and preflight checks SDK-free.
 from __future__ import annotations
 
 import asyncio
-import inspect
 import os
 import weakref
 from typing import Any
@@ -118,8 +116,15 @@ class RunfieldControllerClient(RunfieldArchiveClientMixin):
         self.allow_insecure_http = bool(allow_insecure_http)
         self.request_timeout_sec = request_timeout_sec
         self.transfer_timeout_sec = transfer_timeout_sec
-        self._explicit_proxy_socket = proxy_socket
-        self._explicit_proxy_mode = proxy_mode
+        mode = proxy_mode or os.environ.get("RUNFIELD_CLIENT_PROXY_MODE", "auto")
+        if mode not in {"", "auto", "uds"}:
+            raise ValueError("sii-runfield uses a UDS proxy; select auto or uds")
+        self._proxy_socket = proxy_socket or os.environ.get("RUNFIELD_CLIENT_PROXY_SOCKET") or None
+        self._proxy_binary = os.environ.get("RUNFIELD_CLIENT_PROXY_BIN") or None
+        self._username = os.environ.get("RUNFIELD_USER", "")
+        self._password = os.environ.get("RUNFIELD_PASSWORD", "")
+        if bool(self._username) != bool(self._password):
+            raise ValueError("RUNFIELD_USER and RUNFIELD_PASSWORD must be set together")
         self._sandboxes: dict[str, Any] = {}
 
     @staticmethod
@@ -156,37 +161,14 @@ class RunfieldControllerClient(RunfieldArchiveClientMixin):
             sandbox_state=err_state,
         )
 
-    def _resolve_proxy_settings(self) -> tuple[str | None, str]:
-        raw_mode = (
-            self._explicit_proxy_mode
-            if self._explicit_proxy_mode is not None
-            else os.environ.get("RUNFIELD_CLIENT_PROXY_MODE", "").strip()
-        )
-        raw_socket = (
-            self._explicit_proxy_socket
-            if self._explicit_proxy_socket is not None
-            else os.environ.get("RUNFIELD_CLIENT_PROXY_SOCKET", "").strip()
-        )
-        resolved_socket = raw_socket or None
-        if raw_mode == "direct" and self._explicit_proxy_socket is None:
-            resolved_socket = None
-        if raw_mode:
-            resolved_mode = raw_mode
-        elif resolved_socket is not None:
-            resolved_mode = "uds"
-        else:
-            resolved_mode = "auto"
-        return resolved_socket, resolved_mode
-
     def _config_key(self) -> tuple[Any, ...]:
-        proxy_socket, proxy_mode = self._resolve_proxy_settings()
-        proxy_bin = os.environ.get("RUNFIELD_CLIENT_PROXY_BIN", "").strip() or None
         return (
             self.endpoint,
             self.allow_insecure_http,
-            proxy_socket,
-            proxy_mode,
-            proxy_bin,
+            self._proxy_socket,
+            self._proxy_binary,
+            self._username,
+            self._password,
             self.request_timeout_sec,
             self.transfer_timeout_sec,
         )
@@ -201,23 +183,16 @@ class RunfieldControllerClient(RunfieldArchiveClientMixin):
         key = self._config_key()
         state = per_loop.get(key)
         if state is None:
-            proxy_socket, proxy_mode = key[2], key[3]
-            init_kwargs: dict[str, Any] = {
-                "endpoint": self.endpoint,
-                "allow_insecure_http": self.allow_insecure_http,
-                "proxy_socket": proxy_socket,
-                "proxy_mode": proxy_mode,
-            }
-            try:
-                params = inspect.signature(sdk_client_cls).parameters
-            except (TypeError, ValueError):
-                params = {}
-            if "timeout_seconds" in params or any(
-                param.kind == inspect.Parameter.VAR_KEYWORD
-                for param in params.values()
-            ):
-                init_kwargs["timeout_seconds"] = self.request_timeout_sec
-            state = _LoopSharedState(sdk_client_cls(**init_kwargs))
+            sdk_client = sdk_client_cls(
+                endpoint=self.endpoint,
+                allow_insecure_http=self.allow_insecure_http,
+                timeout_seconds=self.request_timeout_sec,
+                proxy_socket=self._proxy_socket,
+                proxy_binary=self._proxy_binary,
+                username=self._username,
+                password=self._password,
+            )
+            state = _LoopSharedState(sdk_client)
             per_loop[key] = state
         self._sandboxes = state.sandboxes
         return state
@@ -305,7 +280,7 @@ class RunfieldControllerClient(RunfieldArchiveClientMixin):
     async def wait_sandbox_ready(
         self, sandbox_id: str, *, timeout_sec: float
     ) -> dict[str, Any]:
-        """Wait for Sandbox readiness via UDS blocking wait or SDK direct polling."""
+        """Wait for Sandbox readiness through the SDK proxy."""
         sdk_error_cls = self._load_sdk_error()
         _, sbx, _ = await self._resolve_sandbox(
             sandbox_id, timeout_sec=self.request_timeout_sec

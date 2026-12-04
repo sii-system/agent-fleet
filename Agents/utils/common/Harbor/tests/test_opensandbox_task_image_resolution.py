@@ -270,11 +270,96 @@ class TaskImageResolutionTest(unittest.TestCase):
                     operation.assert_called_once()
                     operation.reset_mock()
 
+    def test_prebuilt_only_cache_miss_never_builds_or_reads_credentials(self):
+        self.args.require_prebuilt = True
+        self.responses([])
+        with self.assertRaisesRegex(RuntimeError, "required prebuilt task image"):
+            self.prepare_image()
+        self.credentials.assert_not_called()
+        self.identity.assert_not_called()
+        self.build.assert_not_called()
+        self.copy.assert_not_called()
+
     def test_missing_repository_is_empty(self):
         self.opener.open.side_effect = HTTPError('https://registry.example', 404, 'missing', {}, None)
         target = manager.RegistryTarget('registry.example', 'test-project', self.task.name)
         client = manager.RegistryClient(target, Mock(tls_verify=True, username='', password=''))
         self.assertIsNone(client.latest_image('main', single_service=True))
+
+    def test_runfield_catalog_is_filtered_and_translated(self):
+        publisher = Mock(
+            tls_verify=False,
+            username="fake-user",
+            password="fake-password",
+        )
+        target = manager.RegistryTarget(
+            "registry.example:8080", "test-project", self.task.name
+        )
+        client = manager.RegistryClient(target, publisher, registry_type="runfield")
+        self.opener.open.side_effect = [
+            io.BytesIO(
+                json.dumps(
+                    {
+                        "items": [
+                            {
+                                "repository": target.repository,
+                                "digest": "sha256:" + "a" * 64,
+                                "state": "ready",
+                                "tags": ["main-" + "1" * 20],
+                                "updated": 1_788_220_800,
+                            },
+                            {
+                                "repository": target.repository,
+                                "digest": "sha256:" + "b" * 64,
+                                "state": "converting",
+                                "tags": ["not-ready"],
+                                "updated": 1_788_220_801,
+                            },
+                            {
+                                "repository": "test-project/other-task",
+                                "digest": "sha256:" + "c" * 64,
+                                "state": "ready",
+                                "tags": ["other"],
+                                "updated": 1_788_220_802,
+                            },
+                        ],
+                        "next_offset": 50,
+                    }
+                ).encode()
+            ),
+            io.BytesIO(
+                json.dumps(
+                    {
+                        "items": [
+                            {
+                                "repository": target.repository,
+                                "digest": "sha256:" + "d" * 64,
+                                "state": "ready",
+                                "tags": ["main-" + "2" * 20],
+                                "updated": 1_788_220_900,
+                            }
+                        ],
+                        "next_offset": 0,
+                    }
+                ).encode()
+            ),
+        ]
+
+        selected = client.latest_image("main", single_service=True)
+
+        self.assertEqual(selected["artifact_digest"], "sha256:" + "d" * 64)
+        self.assertEqual(self.opener.open.call_count, 2)
+        first = self.opener.open.call_args_list[0].args[0]
+        second = self.opener.open.call_args_list[1].args[0]
+        self.assertEqual(
+            first.full_url,
+            "http://registry.example:8080/api/artifacts?project=test-project&offset=0",
+        )
+        self.assertIn("offset=50", second.full_url)
+        expected = "Basic " + base64.b64encode(
+            b"fake-user:fake-password"
+        ).decode()
+        self.assertEqual(first.get_header("Authorization"), expected)
 
     def test_query_errors_never_fall_back_to_build(self):
         self.credentials.side_effect = None

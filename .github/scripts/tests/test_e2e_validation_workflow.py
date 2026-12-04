@@ -4,13 +4,52 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from workflow_helpers import step_script
+from workflow_helpers import step_script, workflow_step
 
 ROOT = Path(__file__).resolve().parents[3]
 WORKFLOW = ROOT / ".github" / "workflows" / "harbor-e2e-validation.yml"
 
 
 class E2eValidationWorkflowTest(unittest.TestCase):
+    def test_runfield_nightly_is_container_cache_only_with_docker_rollback(self):
+        run = workflow_step(WORKFLOW, "Run Harbor benchmark")
+        materialize = workflow_step(WORKFLOW, "Materialize Terminal-Bench for Runfield")
+        workflow = WORKFLOW.read_text(encoding="utf-8")
+
+        self.assertIn('"container"', workflow.split("runs-on:", 1)[1].splitlines()[0])
+        self.assertIn('"bare-metal"', workflow.split("runs-on:", 1)[1].splitlines()[0])
+        self.assertEqual(run["env"]["HARBOR_TASK_IMAGE_REQUIRE_PREBUILT"], "1")
+        self.assertEqual(run["env"]["HARBOR_TASK_IMAGE_REGISTRY_TYPE"], "runfield")
+        self.assertEqual(
+            run["env"]["RUNFIELD_CONTROLLER_ENDPOINT"], "http://10.254.73.22:8080"
+        )
+        self.assertIn("secrets.RUNFIELD_USER", run["env"]["RUNFIELD_USER"])
+        self.assertIn("secrets.RUNFIELD_PASSWORD", run["env"]["RUNFIELD_PASSWORD"])
+        self.assertIn("harbor\" download", materialize["run"])
+        self.assertIn("terminal-bench/terminal-bench-2-1", materialize["run"])
+        capacity = workflow_step(WORKFLOW, "Check host capacity")["run"]
+        self.assertIn("Runfield remote concurrency", capacity)
+        self.assertIn("e2e_worker_capacity.py", capacity)
+
+    def test_schedule_and_image_sync_share_the_same_supported_task_set(self):
+        image_workflow = ROOT / ".github/workflows/harbor-terminalbench-images.yml"
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / "output"
+            env = {**os.environ, "GITHUB_OUTPUT": str(output), "RUNNER_TEMP": tmp,
+                   "RUN_ID": "test", "GITHUB_WORKSPACE": str(ROOT), "EVENT_NAME": "schedule",
+                   "INPUT_TASKS": ""}
+            subprocess.run(["bash", "-c", step_script(WORKFLOW, "Resolve run parameters")],
+                           env=env, cwd=ROOT, check=True, capture_output=True)
+            params = dict(line.split("=", 1) for line in output.read_text().splitlines())
+            subprocess.run(["bash", "-c", step_script(image_workflow, "Resolve image task list")],
+                           env=env, cwd=ROOT, check=True)
+            tasks = params["tasks"].split(",")
+            self.assertEqual(tasks, (Path(tmp) / "runfield-image-tasks.txt").read_text().splitlines())
+            self.assertEqual(len(tasks), int(params["expected_trials"]))
+            self.assertEqual(len(tasks), 81)
+            self.assertIn("fix-git", tasks)
+            self.assertTrue({"install-windows-3.11", "qemu-alpine-ssh", "qemu-startup"}.isdisjoint(tasks))
+
     def test_publishes_redacted_joint_artifact_with_gate_fallback(self):
         script = step_script(WORKFLOW, "Publish run summary")
         joint = (ROOT / ".github/scripts/tests/fixtures/harbor-joint-summary.md").read_text()
@@ -100,6 +139,7 @@ class E2eValidationWorkflowTest(unittest.TestCase):
                     ["bash", "-c", script], cwd=root,
                     env={**os.environ, "PATH": f"{binaries}:{os.environ['PATH']}",
                          "PYTHON_BIN": "python3.12", "RUNNER_TEMP": str(temp),
+                         "BACKEND": "docker",
                          "GITHUB_ENV": str(env_file)},
                     capture_output=True, text=True, check=False,
                 )

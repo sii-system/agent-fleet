@@ -406,6 +406,16 @@ def parse_args(argv: Iterable[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--force", action="store_true")
     parser.add_argument(
+        "--require-prebuilt",
+        action="store_true",
+        default=os.environ.get("HARBOR_TASK_IMAGE_REQUIRE_PREBUILT", "0").lower()
+        in {"1", "true"},
+        help=(
+            "resolve an existing Registry image and fail on a cache miss; "
+            "never build or publish"
+        ),
+    )
+    parser.add_argument(
         "--validate-image-hash",
         action=argparse.BooleanOptionalAction,
         default=os.environ.get("HARBOR_TASK_IMAGE_VALIDATE_HASH", "1").lower()
@@ -458,6 +468,10 @@ def parse_args(argv: Iterable[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args(argv)
+    if args.force and args.require_prebuilt:
+        parser.error("--force and --require-prebuilt are mutually exclusive")
+    if args.require_prebuilt and args.reuse_local_upload_cache:
+        parser.error("--require-prebuilt cannot use the local upload cache")
     args.registry = args.registry.strip().removeprefix("https://").rstrip("/")
     args.project = args.project.strip().strip("/")
     args.task_repository = args.task_repository.strip().strip("/")
