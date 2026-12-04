@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import os
 import re
+import shutil
 import ssl
 import subprocess
 import sys
@@ -15,10 +17,16 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.error import HTTPError
-from urllib.parse import quote, urlencode
+from urllib.parse import quote, urlencode, urlsplit
 from urllib.request import HTTPSHandler, ProxyHandler, Request, build_opener
 
 from .oci import DOCKER_MANIFEST, normalize_oci_image_config
+
+_OCI_MANIFEST_ACCEPT = (
+    "application/vnd.docker.distribution.manifest.v2+json, "
+    "application/vnd.oci.image.manifest.v1+json"
+)
+_SHA256_DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
 
 SKOPEO_COPY_ATTEMPTS = 3
 SKOPEO_COPY_RETRY_DELAY_SECONDS = 3
@@ -256,8 +264,181 @@ class SkopeoPublisher:
             raise RuntimeError(f"skopeo inspect returned no manifest digest for {ref}")
         return {"artifact_digest": output[0], "media_type": DOCKER_MANIFEST}
 
+    def _http_opener(self):
+        context = ssl.create_default_context()
+        if not self.tls_verify:
+            context.check_hostname = False
+            context.verify_mode = ssl.CERT_NONE
+        return build_opener(ProxyHandler({}), HTTPSHandler(context=context))
+
+    def _parse_registry_ref(self, ref: str) -> tuple[str, str, str]:
+        registry, slash, rest = ref.partition("/")
+        if not slash or not registry or not rest:
+            raise ValueError(f"invalid registry image reference: {ref!r}")
+        if registry != self.target.registry:
+            raise ValueError(
+                f"registry image reference {ref!r} does not match configured "
+                f"registry {self.target.registry!r}"
+            )
+        if "@" in rest:
+            repository, reference = rest.split("@", 1)
+        elif ":" in rest:
+            repository, reference = rest.rsplit(":", 1)
+        else:
+            raise ValueError(f"registry image reference is missing tag or digest: {ref!r}")
+        if not repository or not reference:
+            raise ValueError(f"invalid registry image reference: {ref!r}")
+        return registry, repository, reference
+
+    def _basic_auth_header(self) -> str | None:
+        if not self.username and not self.password:
+            return None
+        token = base64.b64encode(f"{self.username}:{self.password}".encode()).decode(
+            "ascii"
+        )
+        return f"Basic {token}"
+
+    def _resolve_v2_auth_header(
+        self, opener, challenge: str, *, scheme: str, registry: str
+    ) -> str:
+        if challenge.lower().startswith("bearer "):
+            params = dict(re.findall(r'([a-zA-Z_]+)="([^"]*)"', challenge[7:]))
+            realm = params.get("realm", "")
+            parsed = urlsplit(realm)
+            if parsed.scheme not in {"http", "https"} or (
+                parsed.scheme,
+                parsed.netloc,
+            ) != (scheme, registry):
+                raise RuntimeError(
+                    f"refusing OCI Bearer token realm outside configured registry {registry!r}"
+                )
+            query = {
+                key: params[key] for key in ("service", "scope") if params.get(key)
+            }
+            token_url = realm
+            if query:
+                sep = "&" if parsed.query else "?"
+                token_url = f"{realm}{sep}{urlencode(query)}"
+            token_req = Request(token_url)
+            basic = self._basic_auth_header()
+            if basic:
+                token_req.add_unredirected_header("Authorization", basic)
+            with opener.open(token_req, timeout=30) as response:
+                payload = json.load(response)
+            token = (
+                payload.get("token") or payload.get("access_token")
+                if isinstance(payload, dict)
+                else None
+            )
+            if not isinstance(token, str) or not token:
+                raise RuntimeError(
+                    f"OCI token endpoint did not return a bearer token for {registry!r}"
+                )
+            return f"Bearer {token}"
+        if challenge.lower().startswith("basic "):
+            basic = self._basic_auth_header()
+            if not basic:
+                raise RuntimeError(
+                    f"OCI registry {registry!r} requires Basic credentials"
+                )
+            return basic
+        raise RuntimeError(
+            f"unsupported OCI registry authentication challenge for {registry!r}"
+        )
+
+    def _v2_get(
+        self,
+        opener,
+        url: str,
+        *,
+        scheme: str,
+        registry: str,
+        auth_header: str | None,
+        accept: str | None = None,
+    ) -> tuple[bytes, str | None]:
+        def build_request(header: str | None) -> Request:
+            request = Request(url)
+            if accept:
+                request.add_header("Accept", accept)
+            if header:
+                request.add_unredirected_header("Authorization", header)
+            return request
+
+        try:
+            with opener.open(build_request(auth_header), timeout=30) as response:
+                return response.read(), auth_header
+        except HTTPError as error:
+            if error.code != 401 or auth_header is not None:
+                raise
+            challenge = error.headers.get("WWW-Authenticate", "") if error.headers else ""
+            error.close()
+            resolved_auth = self._resolve_v2_auth_header(
+                opener, challenge, scheme=scheme, registry=registry
+            )
+            with opener.open(build_request(resolved_auth), timeout=30) as response:
+                return response.read(), resolved_auth
+
+    def _inspect_config_via_http(self, ref: str) -> dict[str, object]:
+        registry, repository, reference = self._parse_registry_ref(ref)
+        scheme = "https" if self.tls_verify else "http"
+        opener = self._http_opener()
+        encoded_repo = quote(repository, safe="/")
+        manifest_url = (
+            f"{scheme}://{registry}/v2/{encoded_repo}/manifests/"
+            f"{quote(reference, safe=':')}"
+        )
+        manifest_bytes, auth_header = self._v2_get(
+            opener,
+            manifest_url,
+            scheme=scheme,
+            registry=registry,
+            auth_header=None,
+            accept=_OCI_MANIFEST_ACCEPT,
+        )
+        if reference.startswith("sha256:"):
+            actual = f"sha256:{hashlib.sha256(manifest_bytes).hexdigest()}"
+            if actual != reference:
+                raise RuntimeError(
+                    f"OCI manifest digest mismatch for {ref}: got {actual}"
+                )
+        try:
+            manifest = json.loads(manifest_bytes)
+        except ValueError as exc:
+            raise RuntimeError(f"OCI manifest returned invalid JSON for {ref}") from exc
+        config_desc = manifest.get("config") if isinstance(manifest, dict) else None
+        config_digest = (
+            config_desc.get("digest") if isinstance(config_desc, dict) else None
+        )
+        if not isinstance(config_digest, str) or not _SHA256_DIGEST.fullmatch(
+            config_digest
+        ):
+            raise RuntimeError(f"OCI manifest missing valid config digest for {ref}")
+        blob_url = (
+            f"{scheme}://{registry}/v2/{encoded_repo}/blobs/"
+            f"{quote(config_digest, safe=':')}"
+        )
+        config_bytes, _ = self._v2_get(
+            opener,
+            blob_url,
+            scheme=scheme,
+            registry=registry,
+            auth_header=auth_header,
+        )
+        actual_config = f"sha256:{hashlib.sha256(config_bytes).hexdigest()}"
+        if actual_config != config_digest:
+            raise RuntimeError(
+                f"OCI config digest mismatch for {ref}: expected {config_digest}, got {actual_config}"
+            )
+        try:
+            payload = json.loads(config_bytes)
+        except ValueError as exc:
+            raise RuntimeError(f"OCI config blob returned invalid JSON for {ref}") from exc
+        return normalize_oci_image_config(payload)
+
     def inspect_config(self, ref: str) -> dict[str, object]:
         """Return the final image config for a published or external image."""
+        if shutil.which("skopeo") is None:
+            return self._inspect_config_via_http(ref)
         self.login()
         command = ["skopeo", "inspect", "--authfile", self._authfile, "--config"]
         command.append("--tls-verify=true" if self.tls_verify else "--tls-verify=false")

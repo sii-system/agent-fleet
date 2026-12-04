@@ -55,7 +55,8 @@ For consumers that must never build, use `--require-prebuilt` or
 `HARBOR_TASK_IMAGE_REQUIRE_PREBUILT=1`. The manager resolves and validates the
 remote content-derived tag, writes the immutable Bundle, and fails with an
 image-sync instruction when the repository is empty. This mode needs Registry
-access and Skopeo, but not Docker or Buildx.
+access and falls back to OCI Distribution v2 HTTP config inspection when Skopeo
+is unavailable; it does not need Docker, Buildx, or Skopeo.
 
 `HARBOR_TASK_IMAGE_REGISTRY_TYPE=runfield` selects Runfield's authenticated
 `/api/artifacts` catalog instead of Harbor's `/api/v2.0` artifact endpoint.

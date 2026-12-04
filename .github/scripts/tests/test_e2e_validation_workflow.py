@@ -26,6 +26,8 @@ class E2eValidationWorkflowTest(unittest.TestCase):
         self.assertIn("secrets.RUNFIELD_USER", run["env"]["RUNFIELD_USER"])
         self.assertIn("vars.RUNFIELD_USER", run["env"]["RUNFIELD_USER"])
         self.assertIn("secrets.RUNFIELD_PASSWORD", run["env"]["RUNFIELD_PASSWORD"])
+        prereq = workflow_step(WORKFLOW, "Validate prerequisites")["run"]
+        self.assertNotIn("skopeo", prereq)
         self.assertIn("harbor\" download", materialize["run"])
         self.assertIn("terminal-bench/terminal-bench-2-1", materialize["run"])
         capacity = workflow_step(WORKFLOW, "Check host capacity")["run"]

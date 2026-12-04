@@ -107,9 +107,6 @@ jobs:
               echo "::error::Harbor dependency-cache builder requires Python 3.12, got $($required_python --version 2>&1)" >&2
               exit 1
             fi
-          elif ! command -v skopeo >/dev/null 2>&1; then
-            echo "::error::Runfield cache-only image resolution requires skopeo" >&2
-            exit 1
           fi
           # Refresh this workflow's runner when repository dependency pins change.
           # Keep it separate from other workloads on the shared host.

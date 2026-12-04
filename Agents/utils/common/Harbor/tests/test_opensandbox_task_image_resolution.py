@@ -490,3 +490,99 @@ class TaskImageResolutionTest(unittest.TestCase):
             command = run.call_args.args[0]
             authfile = Path(command[command.index('--authfile') + 1])
             self.assertEqual(json.loads(authfile.read_text()), {'auths': {}})
+
+    def test_inspect_config_falls_back_to_oci_http_bearer_without_skopeo(self):
+        import hashlib
+        from email.message import Message
+
+        target = manager.RegistryTarget('registry.example:8080', 'test-project', self.task.name)
+        publisher = manager.SkopeoPublisher(target, 'fake-user', 'fake-password', tls_verify=False)
+        self.addCleanup(publisher.close)
+
+        config_bytes = json.dumps(
+            {
+                'config': {
+                    'WorkingDir': '/app',
+                    'Cmd': ['/bin/sh'],
+                    'ExposedPorts': {'8080/tcp': {}},
+                }
+            }
+        ).encode()
+        config_digest = 'sha256:' + hashlib.sha256(config_bytes).hexdigest()
+        manifest_bytes = json.dumps({'config': {'digest': config_digest}}).encode()
+        manifest_digest = 'sha256:' + hashlib.sha256(manifest_bytes).hexdigest()
+        digest_ref = f'registry.example:8080/test-project/{self.task.name}@{manifest_digest}'
+
+        challenge_headers = Message()
+        challenge_headers['Www-Authenticate'] = (
+            'Bearer realm="http://registry.example:8080/token",'
+            'service="registry.example:8080",'
+            f'scope="repository:test-project/{self.task.name}:pull"'
+        )
+        opener = Mock()
+        opener.open.side_effect = [
+            HTTPError(
+                f'http://registry.example:8080/v2/test-project/{self.task.name}/manifests/{manifest_digest}',
+                401,
+                'Unauthorized',
+                challenge_headers,
+                None,
+            ),
+            io.BytesIO(json.dumps({'token': 'bearer-tok'}).encode()),
+            io.BytesIO(manifest_bytes),
+            io.BytesIO(config_bytes),
+        ]
+
+        with patch.object(image_registry.shutil, 'which', return_value=None), patch.object(
+            image_registry, 'build_opener', return_value=opener
+        ), patch.object(image_registry.subprocess, 'run') as run:
+            config = self.real_inspect_config(publisher, digest_ref)
+
+        run.assert_not_called()
+        self.assertEqual(config['working_dir'], '/app')
+        self.assertEqual(config['cmd'], ['/bin/sh'])
+        self.assertEqual(config['exposed_ports'], [{'port': 8080, 'protocol': 'tcp'}])
+        token_req = opener.open.call_args_list[1].args[0]
+        self.assertIn('http://registry.example:8080/token?', token_req.full_url)
+        expected_basic = 'Basic ' + base64.b64encode(b'fake-user:fake-password').decode()
+        self.assertEqual(token_req.get_header('Authorization'), expected_basic)
+        redirected = HTTPRedirectHandler().redirect_request(
+            token_req, None, 302, 'redirect', {}, 'http://other.example/token'
+        )
+        self.assertIsNone(redirected.get_header('Authorization'))
+        manifest_req = opener.open.call_args_list[2].args[0]
+        blob_req = opener.open.call_args_list[3].args[0]
+        self.assertEqual(manifest_req.get_header('Authorization'), 'Bearer bearer-tok')
+        self.assertEqual(blob_req.get_header('Authorization'), 'Bearer bearer-tok')
+
+    def test_inspect_config_http_fallback_rejects_foreign_realm_and_bad_digest(self):
+        from email.message import Message
+
+        target = manager.RegistryTarget('registry.example:8080', 'test-project', self.task.name)
+        publisher = manager.SkopeoPublisher(target, 'fake-user', 'fake-password', tls_verify=False)
+        self.addCleanup(publisher.close)
+
+        bad_headers = Message()
+        bad_headers['Www-Authenticate'] = 'Bearer realm="https://evil.example/token",service="x"'
+        opener = Mock()
+        opener.open.side_effect = [
+            HTTPError('http://registry.example:8080/v2/x/manifests/sha256:' + 'a' * 64, 401, 'Unauthorized', bad_headers, None)
+        ]
+        with (
+            patch.object(image_registry.shutil, 'which', return_value=None),
+            patch.object(image_registry, 'build_opener', return_value=opener),
+            self.assertRaisesRegex(RuntimeError, 'outside configured registry'),
+        ):
+            self.real_inspect_config(
+                publisher, f'registry.example:8080/test-project/{self.task.name}@sha256:{"a" * 64}'
+            )
+
+        opener.open.side_effect = [io.BytesIO(b'{"config": {"digest": "sha256:' + b'b' * 64 + b'"}}')]
+        with (
+            patch.object(image_registry.shutil, 'which', return_value=None),
+            patch.object(image_registry, 'build_opener', return_value=opener),
+            self.assertRaisesRegex(RuntimeError, 'manifest digest mismatch'),
+        ):
+            self.real_inspect_config(
+                publisher, f'registry.example:8080/test-project/{self.task.name}@sha256:{"a" * 64}'
+            )
