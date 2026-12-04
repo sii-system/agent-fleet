@@ -4,7 +4,7 @@ name: Harbor Terminal-Bench 2.1 Nightly
   workflow_dispatch:
     inputs:
       tasks:
-        description: Comma-separated tb21 task names; empty runs the canary set
+        description: Comma-separated tb21 task names, or 'all' for full set; empty runs the canary set
         required: false
         type: string
       agent:
@@ -173,7 +173,11 @@ jobs:
         run: |
           set -euo pipefail
           if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
-            tasks="${INPUT_TASKS:-$CANARY_TASKS}"
+            if [[ "${INPUT_TASKS:-}" == "all" ]]; then
+              tasks=""
+            else
+              tasks="${INPUT_TASKS:-$CANARY_TASKS}"
+            fi
           else
             tasks=""
           fi
@@ -250,7 +254,7 @@ jobs:
           HARBOR_ENVIRONMENT_TYPE: ${{ steps.params.outputs.backend }}
           RUNFIELD_CONTROLLER_ENDPOINT: http://10.254.73.22:8080
           RUNFIELD_CONTROLLER_ALLOW_INSECURE_HTTP: "1"
-          RUNFIELD_USER: ${{ steps.params.outputs.backend == 'runfield' && secrets.RUNFIELD_USER || '' }}
+          RUNFIELD_USER: ${{ steps.params.outputs.backend == 'runfield' && (secrets.RUNFIELD_USER || vars.RUNFIELD_USER) || '' }}
           RUNFIELD_PASSWORD: ${{ steps.params.outputs.backend == 'runfield' && secrets.RUNFIELD_PASSWORD || '' }}
           RUNFIELD_SANDBOX_TTL_SECONDS: "7200"
           YICLOUD_HARBOR_HOST: 10.254.73.22:8080

@@ -62,7 +62,7 @@ jobs:
 
       - name: Ensure Runfield Registry project
         env:
-          RUNFIELD_USER: ${{ secrets.RUNFIELD_USER }}
+          RUNFIELD_USER: ${{ secrets.RUNFIELD_USER || vars.RUNFIELD_USER }}
           RUNFIELD_PASSWORD: ${{ secrets.RUNFIELD_PASSWORD }}
         run: |
           set -euo pipefail
@@ -96,7 +96,7 @@ jobs:
 
       - name: Build and upload missing images
         env:
-          YICLOUD_HARBOR_USERNAME: ${{ secrets.RUNFIELD_USER }}
+          YICLOUD_HARBOR_USERNAME: ${{ secrets.RUNFIELD_USER || vars.RUNFIELD_USER }}
           YICLOUD_HARBOR_PASSWORD: ${{ secrets.RUNFIELD_PASSWORD }}
           YICLOUD_HARBOR_HOST: 10.254.73.22:8080
           YICLOUD_HARBOR_PROJECT: terminal-bench21

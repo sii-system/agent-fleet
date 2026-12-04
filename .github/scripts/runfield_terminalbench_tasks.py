@@ -5,9 +5,9 @@ from pathlib import Path
 
 TASK_LIST = Path(__file__).resolve().parents[2] / "Tasks/Terminal-bench-2/harbor_terminalbench21_tasks.txt"
 EXCLUDED = {
-    "install-windows-3.11", "qemu-alpine-ssh", "qemu-startup",
-    "break-filter-js-from-html", "crack-7z-hash", "feal-differential-cryptanalysis",
-    "feal-linear-cryptanalysis", "vulnerable-secret",
+    "install-windows-3.11",
+    "qemu-alpine-ssh",
+    "qemu-startup",
 }
 
 

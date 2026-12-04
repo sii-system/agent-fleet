@@ -24,6 +24,7 @@ class E2eValidationWorkflowTest(unittest.TestCase):
             run["env"]["RUNFIELD_CONTROLLER_ENDPOINT"], "http://10.254.73.22:8080"
         )
         self.assertIn("secrets.RUNFIELD_USER", run["env"]["RUNFIELD_USER"])
+        self.assertIn("vars.RUNFIELD_USER", run["env"]["RUNFIELD_USER"])
         self.assertIn("secrets.RUNFIELD_PASSWORD", run["env"]["RUNFIELD_PASSWORD"])
         self.assertIn("harbor\" download", materialize["run"])
         self.assertIn("terminal-bench/terminal-bench-2-1", materialize["run"])
@@ -46,9 +47,20 @@ class E2eValidationWorkflowTest(unittest.TestCase):
             tasks = params["tasks"].split(",")
             self.assertEqual(tasks, (Path(tmp) / "runfield-image-tasks.txt").read_text().splitlines())
             self.assertEqual(len(tasks), int(params["expected_trials"]))
-            self.assertEqual(len(tasks), 81)
+            self.assertEqual(len(tasks), 86)
             self.assertIn("fix-git", tasks)
             self.assertTrue({"install-windows-3.11", "qemu-alpine-ssh", "qemu-startup"}.isdisjoint(tasks))
+
+            dispatch_all_output = Path(tmp) / "dispatch-all-output"
+            subprocess.run(
+                ["bash", "-c", step_script(WORKFLOW, "Resolve run parameters")],
+                env={**env, "GITHUB_OUTPUT": str(dispatch_all_output), "EVENT_NAME": "workflow_dispatch",
+                     "INPUT_TASKS": "all"},
+                cwd=ROOT, check=True, capture_output=True,
+            )
+            dispatch_all = dict(line.split("=", 1) for line in dispatch_all_output.read_text().splitlines())
+            self.assertEqual(dispatch_all["tasks"].split(","), tasks)
+            self.assertEqual(int(dispatch_all["expected_trials"]), 86)
 
     def test_publishes_redacted_joint_artifact_with_gate_fallback(self):
         script = step_script(WORKFLOW, "Publish run summary")
