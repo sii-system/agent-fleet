@@ -15,6 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import task_image_manager.registry as image_registry
 import task_image_manager.service_images as image_planner
+import task_image_manager.task_preparation as image_preparation
 from task_image_manager import task_cli as manager
 from task_image_manager.build_engine import image_build
 
@@ -279,6 +280,26 @@ class TaskImageResolutionTest(unittest.TestCase):
         self.identity.assert_not_called()
         self.build.assert_not_called()
         self.copy.assert_not_called()
+
+    def test_prebuilt_only_skips_build_proxy_and_source_probes(self):
+        self.args.require_prebuilt = True
+        self.args.use_proxy = True
+        self.responses([self.artifact('main-aaaaaaaaaaaaaaaaaaaa')])
+        with (
+            patch.object(
+                image_preparation,
+                'select_build_sources',
+                side_effect=AssertionError('prebuilt-only must not probe build sources'),
+            ),
+            patch.object(
+                image_preparation,
+                'proxy_build_args',
+                side_effect=AssertionError('prebuilt-only must not require build proxy'),
+            ),
+        ):
+            image = self.prepare_image()
+        self.assertEqual(image['tag'], 'main-aaaaaaaaaaaaaaaaaaaa')
+        self.build.assert_not_called()
 
     def test_missing_repository_is_empty(self):
         self.opener.open.side_effect = HTTPError('https://registry.example', 404, 'missing', {}, None)

@@ -29,6 +29,7 @@ HARBOR_RUNNER_UV_INSTALL_DIR="${HARBOR_RUNNER_UV_INSTALL_DIR:-$HOME/.local/share
 HARBOR_RUNNER_UV_BIN="${HARBOR_RUNNER_UV_BIN:-}"
 HARBOR_RUNNER_UV_INSTALLER_URL="${HARBOR_RUNNER_UV_INSTALLER_URL:-https://releases.astral.sh/github/uv/releases/download/$HARBOR_RUNNER_UV_VERSION/uv-installer.sh}"
 HARBOR_RUNNER_PYTHON_MIRROR="${HARBOR_RUNNER_PYTHON_MIRROR:-https://ghproxy.net/https://github.com/astral-sh/python-build-standalone/releases/download}"
+HARBOR_RUNNER_PYPI_MIRROR="${HARBOR_RUNNER_PYPI_MIRROR-https://mirrors.cloud.tencent.com/pypi/simple}"
 
 for required_file in "$HARBOR_RUNNER_REQUIREMENTS" "$HARBOR_RUNNER_VALIDATOR"; do
   if [[ ! -f "$required_file" ]]; then
@@ -105,10 +106,24 @@ if ! UV_PYTHON_INSTALL_MIRROR="$HARBOR_RUNNER_PYTHON_MIRROR" \
     --python "$HARBOR_RUNNER_PYTHON_VERSION" \
     "$HARBOR_RUNNER_HOST_DIR"
 fi
-UV_LINK_MODE=copy "$HARBOR_RUNNER_UV_BIN" pip install \
-  --only-binary :all: \
-  --python "$HARBOR_RUNNER_HOST_DIR/bin/python" \
-  --requirement "$HARBOR_RUNNER_REQUIREMENTS"
+if [[ -z "${UV_DEFAULT_INDEX:-}" && -n "$HARBOR_RUNNER_PYPI_MIRROR" ]]; then
+  if ! UV_LINK_MODE=copy UV_DEFAULT_INDEX="$HARBOR_RUNNER_PYPI_MIRROR" \
+    "$HARBOR_RUNNER_UV_BIN" pip install \
+      --only-binary :all: \
+      --python "$HARBOR_RUNNER_HOST_DIR/bin/python" \
+      --requirement "$HARBOR_RUNNER_REQUIREMENTS"; then
+    info "PyPI mirror failed; falling back to the upstream index"
+    UV_LINK_MODE=copy "$HARBOR_RUNNER_UV_BIN" pip install \
+      --only-binary :all: \
+      --python "$HARBOR_RUNNER_HOST_DIR/bin/python" \
+      --requirement "$HARBOR_RUNNER_REQUIREMENTS"
+  fi
+else
+  UV_LINK_MODE=copy "$HARBOR_RUNNER_UV_BIN" pip install \
+    --only-binary :all: \
+    --python "$HARBOR_RUNNER_HOST_DIR/bin/python" \
+    --requirement "$HARBOR_RUNNER_REQUIREMENTS"
+fi
 "$HARBOR_RUNNER_UV_BIN" pip check \
   --python "$HARBOR_RUNNER_HOST_DIR/bin/python"
 
