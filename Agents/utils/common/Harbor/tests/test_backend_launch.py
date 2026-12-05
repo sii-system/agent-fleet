@@ -142,6 +142,29 @@ class BackendLaunchTests(unittest.TestCase):
         self.assertIn("--dry-run", arguments)
         self.assertFalse((self.root / "injected").exists())
 
+    def test_runfield_converts_mutable_task_image_instead_of_bypassing_manager(self):
+        task = self.root / "task"
+        (task / "environment").mkdir(parents=True)
+        (task / "task.toml").write_text(
+            '[environment]\ndocker_image = "upstream.example/task:mutable"\n'
+        )
+        (task / "environment/Dockerfile").write_text("FROM scratch\n")
+        result = self.run_helper(
+            "image-plan",
+            str(self.root / "bundle.json"),
+            HARBOR_ENVIRONMENT_TYPE="runfield",
+            HARBOR_TASK_IMAGE_REQUIRE_PREBUILT="1",
+            DATASET_PATH=str(self.root),
+            HARBOR_INCLUDE_TASKS="task",
+            HARBOR_TASK_IMAGE_CLI="/builder/task_cli.py",
+            YICLOUD_HARBOR_PROJECT="terminal-bench21",
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        arguments = self.evaluate(result.stdout, "manager_args")
+        self.assertEqual(arguments[0], "/builder/task_cli.py")
+        self.assertIn("--dataset-root", arguments)
+        self.assertNotIn("upstream.example/task:mutable", result.stdout)
+
     def test_native_and_failed_manager_results_emit_no_partial_assignments(self):
         native = self.run_helper(
             "image-plan", "unused.json", HARBOR_ENVIRONMENT_TYPE="opensandbox",

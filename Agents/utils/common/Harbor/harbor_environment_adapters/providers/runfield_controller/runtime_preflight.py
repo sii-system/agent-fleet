@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 from collections.abc import Mapping
 from typing import Any
@@ -39,6 +40,15 @@ def validate_runfield_agent_runtime(
     required = required_agent_runtime(config)
     endpoint = config.get("RUNFIELD_CONTROLLER_ENDPOINT", "").rstrip("/")
     request = Request(endpoint + "/v1alpha1/status", method="GET")
+    username = config.get("RUNFIELD_USER", "")
+    password = config.get("RUNFIELD_PASSWORD", "")
+    if bool(username) != bool(password):
+        raise ValueError("RUNFIELD_USER and RUNFIELD_PASSWORD must be set together")
+    if username:
+        token = base64.b64encode(f"{username}:{password}".encode()).decode("ascii")
+        # The default redirect handler drops unredirected headers when the
+        # destination changes, so Controller credentials stay on this origin.
+        request.add_unredirected_header("Authorization", f"Basic {token}")
     transport = opener or build_opener(ProxyHandler({}))
     try:
         with transport.open(request, timeout=15) as response:

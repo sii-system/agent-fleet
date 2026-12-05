@@ -1,0 +1,136 @@
+name: Harbor Terminal-Bench Runfield Images
+
+"on":
+  workflow_dispatch:
+    inputs:
+      tasks:
+        description: Comma-separated task names; empty syncs the nightly task list
+        required: false
+        type: string
+      concurrency:
+        description: Concurrent image builds
+        required: false
+        default: "2"
+        type: string
+      force:
+        description: Rebuild and republish even when the content tag exists
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: harbor-terminalbench-runfield-images
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    name: Sync Terminal-Bench images to Runfield
+    runs-on: [self-hosted, Linux, X64, bare-metal]
+    environment: self-hosted-env
+    timeout-minutes: 720
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Prepare image builder
+        run: |
+          set -euo pipefail
+          export AGENT_FLEET_REQUIRE_DOCKER=1 HARBOR_TASK_IMAGE_BUILD_TOOLS_SETUP=1
+          # shellcheck source=scripts/prerequisites.sh
+          source scripts/prerequisites.sh
+          agent_fleet_bootstrap_setup_prerequisites
+          docker buildx version
+          command -v skopeo >/dev/null
+          runner_dir="$RUNNER_TEMP/harbor-terminalbench-image-runner"
+          no_image_dir="$RUNNER_TEMP/harbor-terminalbench-image-no-image"
+          HARBOR_RUNNER_IMAGE_DIR="$no_image_dir" \
+          HARBOR_RUNNER_HOST_DIR="$runner_dir" \
+            bash Agents/utils/common/Harbor/setup_runner_env.sh
+          docker_config="$(mktemp -d "${RUNNER_TEMP}/runfield-docker-config.XXXXXX")"
+          printf '{"auths":{}}\n' > "$docker_config/config.json"
+          {
+            printf 'HARBOR_RUNNER_HOST_DIR=%s\n' "$runner_dir"
+            printf 'HARBOR_RUNNER_IMAGE_DIR=%s\n' "$no_image_dir"
+            printf 'HARBOR_TASK_IMAGE_DOCKER_CONFIG=%s\n' "$docker_config/config.json"
+          } >> "$GITHUB_ENV"
+
+      - name: Ensure Runfield Registry project
+        env:
+          RUNFIELD_USER: ${{ secrets.RUNFIELD_USER || vars.RUNFIELD_USER }}
+          RUNFIELD_PASSWORD: ${{ secrets.RUNFIELD_PASSWORD }}
+        run: |
+          set -euo pipefail
+          python3 .github/scripts/runfield_registry_project.py \
+            --endpoint http://10.254.73.22:8080 \
+            --project terminal-bench21 \
+            --allow-insecure-http
+
+      - name: Materialize Terminal-Bench
+        id: dataset
+        run: |
+          set -euo pipefail
+          export_root="$(mktemp -d "${RUNNER_TEMP}/terminalbench21.XXXXXX")"
+          "$HARBOR_RUNNER_HOST_DIR/bin/harbor" download \
+            terminal-bench/terminal-bench-2-1 \
+            --output-dir "$export_root" \
+            --export
+          dataset="$export_root/terminal-bench-2-1"
+          [[ -d "$dataset" ]]
+          printf 'path=%s\n' "$dataset" >> "$GITHUB_OUTPUT"
+
+      - name: Resolve image task list
+        id: tasks
+        env:
+          INPUT_TASKS: ${{ inputs.tasks }}
+        run: |
+          set -euo pipefail
+          task_list="$RUNNER_TEMP/runfield-image-tasks.txt"
+          python3 .github/scripts/runfield_terminalbench_tasks.py --tasks="$INPUT_TASKS" > "$task_list"
+          printf 'path=%s\n' "$task_list" >> "$GITHUB_OUTPUT"
+
+      - name: Build and upload missing images
+        env:
+          YICLOUD_HARBOR_USERNAME: ${{ secrets.RUNFIELD_USER || vars.RUNFIELD_USER }}
+          YICLOUD_HARBOR_PASSWORD: ${{ secrets.RUNFIELD_PASSWORD }}
+          YICLOUD_HARBOR_HOST: 10.254.73.22:8080
+          YICLOUD_HARBOR_PROJECT: terminal-bench21
+          YICLOUD_HARBOR_TLS_VERIFY: "0"
+          HARBOR_TASK_IMAGE_REGISTRY_TYPE: runfield
+          DATASET_PATH: ${{ steps.dataset.outputs.path }}
+          TASK_LIST: ${{ steps.tasks.outputs.path }}
+          BUILD_CONCURRENCY: ${{ inputs.concurrency }}
+          FORCE_BUILD: ${{ inputs.force }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$BUILD_CONCURRENCY" =~ ^[1-9][0-9]*$ ]] || (( BUILD_CONCURRENCY > 16 )); then
+            echo "::error::concurrency must be an integer between 1 and 16" >&2
+            exit 1
+          fi
+          # dataset_cli prunes its active builder cache. Scope that cache to this job.
+          builder="tb21-images-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          docker buildx create --name "$builder" --driver docker-container --driver-opt network=host
+          trap 'docker buildx rm "$builder"' EXIT
+          export BUILDX_BUILDER="$builder"
+          command=(
+            "$HARBOR_RUNNER_HOST_DIR/bin/python"
+            Agents/utils/common/Harbor/task_image_manager/dataset_cli.py
+            "$DATASET_PATH"
+            terminalbench21
+            --task-list "$TASK_LIST"
+            --concurrency "$BUILD_CONCURRENCY"
+            --prebuild-root "$RUNNER_TEMP/runfield-image-sync"
+            --registry "$YICLOUD_HARBOR_HOST"
+            --project "$YICLOUD_HARBOR_PROJECT"
+            --cache-root "$RUNNER_TEMP/runfield-image-cache"
+            --no-registry-tls-verify
+          )
+          if [[ "$FORCE_BUILD" == "true" ]]; then
+            command+=(--force)
+          fi
+          "${command[@]}"

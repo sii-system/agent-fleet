@@ -7,6 +7,7 @@ readiness; task_cli.py continues to own image construction and publication.
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -26,7 +27,9 @@ class ImageSelection:
 
 
 def task_image_ref(config: Mapping[str, str]) -> str:
-    if config.get("HARBOR_NATIVE_CONCURRENCY") == "1":
+    require_prebuilt = config.get("HARBOR_TASK_IMAGE_REQUIRE_PREBUILT", "").lower()
+    if config.get("HARBOR_NATIVE_CONCURRENCY") == "1" or require_prebuilt in {"1", "true"}:
+        # Resolve the converted digest in the configured task registry.
         return ""
     task = Path(config.get("DATASET_PATH", "")) / config.get("HARBOR_INCLUDE_TASKS", "")
     if not (task / "task.toml").is_file():
@@ -39,6 +42,10 @@ def task_image_ref(config: Mapping[str, str]) -> str:
         raise ImageSelectionError("failed to read Harbor task image from task.toml") from error
     if any(character.isspace() for character in ref):
         raise ImageSelectionError("task docker_image must be a single image reference")
+    if config.get("HARBOR_ENVIRONMENT_TYPE") == "runfield" and not re.fullmatch(
+        r"[^/@]+(?:/[^/@]+)+@sha256:[0-9a-f]{64}", ref
+    ):
+        return ""
     return ref
 
 

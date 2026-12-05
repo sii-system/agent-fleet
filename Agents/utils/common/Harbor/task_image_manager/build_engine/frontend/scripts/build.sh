@@ -24,7 +24,7 @@ unset GOROOT
 export GOCACHE="$FRONTEND_WORK_DIR/go-cache"
 export GOPATH="$FRONTEND_WORK_DIR/go"
 export CGO_ENABLED=0
-timeout 600 git clone --single-branch --branch "${upstream[0]}" \
+timeout 600 git clone --depth 1 --single-branch --branch "${upstream[0]}" \
     "$buildkit_source" \
     "$FRONTEND_WORK_DIR/upstream"
 test "$(git -C "$FRONTEND_WORK_DIR/upstream" rev-parse HEAD)" = "${upstream[1]}"
