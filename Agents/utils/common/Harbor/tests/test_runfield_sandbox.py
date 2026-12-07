@@ -771,6 +771,34 @@ class RunfieldLifecycleTests(unittest.IsolatedAsyncioTestCase):
             await zero_exec_env.download_dir("/logs/agent", Path(tmp) / "out2")
             zero_exec_env._client.upload_archive.assert_awaited_once()
 
+    async def test_exec_expands_verifier_path_prepend_and_strips_control_var(self):
+        environment = self.environment()
+        environment._sandbox_id = "sbx-verifier-path"
+        environment._harbor_dirs_prepared = True
+        environment._client.create_execution.return_value = {
+            "execution_id": "exec-path",
+            "state": "succeeded",
+            "exit_code": 0,
+            "stdout": {"committed_bytes": 0, "truncated": False},
+            "stderr": {"committed_bytes": 0, "truncated": False},
+        }
+        caller_env = {
+            "HARBOR_VERIFIER_PATH_PREPEND": "/root/.local/bin:/opt/tb-uv-backup/bin",
+            "KEEP_ME": "1",
+        }
+        await environment.exec("uvx pytest", env=caller_env)
+        req = environment._client.create_execution.await_args.args[1]
+        self.assertEqual(
+            req["argv"],
+            [
+                "/bin/bash",
+                "-c",
+                'export PATH=/root/.local/bin:/opt/tb-uv-backup/bin:"$PATH";\nuvx pytest',
+            ],
+        )
+        self.assertEqual(req["env"], {"KEEP_ME": "1"})
+        self.assertIn("HARBOR_VERIFIER_PATH_PREPEND", caller_env)
+
     async def test_first_exec_with_deferred_harbor_cwd_materializes_directories_before_exec(
         self,
     ):

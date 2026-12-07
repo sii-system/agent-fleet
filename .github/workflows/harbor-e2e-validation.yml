@@ -13,7 +13,7 @@ name: Harbor Terminal-Bench 2.1 Nightly
         default: claude-code
         type: string
       workers:
-        description: Concurrency; empty uses RUNFIELD_NIGHTLY_WORKERS or 4
+        description: Concurrency; empty uses RUNFIELD_NIGHTLY_WORKERS or 12
         required: false
         type: string
       backend:
@@ -37,7 +37,7 @@ jobs:
     name: Harbor terminalbench21 e2e
     runs-on: ${{ fromJSON((inputs.backend || 'runfield') == 'runfield' && '["self-hosted","Linux","X64","container"]' || '["self-hosted","Linux","X64","bare-metal"]') }}
     environment: self-hosted-env
-    timeout-minutes: 480
+    timeout-minutes: ${{ (inputs.backend || 'runfield') == 'runfield' && 240 || 480 }}
 
     steps:
       - name: Repair stale Harbor artifact permissions
@@ -124,11 +124,11 @@ jobs:
         id: capacity
         env:
           BACKEND: ${{ inputs.backend || 'runfield' }}
-          REQUESTED_WORKERS: ${{ inputs.workers || (((inputs.backend || 'runfield') == 'runfield') && (vars.RUNFIELD_NIGHTLY_WORKERS || '4')) || '' }}
+          REQUESTED_WORKERS: ${{ inputs.workers || (((inputs.backend || 'runfield') == 'runfield') && (vars.RUNFIELD_NIGHTLY_WORKERS || '12')) || '' }}
         run: |
           set -euo pipefail
           if [[ "${BACKEND:-runfield}" == "runfield" ]]; then
-            workers="${REQUESTED_WORKERS:-4}"
+            workers="${REQUESTED_WORKERS:-12}"
             if [[ ! "$workers" =~ ^[1-9][0-9]*$ ]] || (( workers > 64 )); then
               echo "::error::Runfield workers must be an integer between 1 and 64" >&2
               exit 1
@@ -253,7 +253,7 @@ jobs:
           RUNFIELD_CONTROLLER_ALLOW_INSECURE_HTTP: "1"
           RUNFIELD_USER: ${{ steps.params.outputs.backend == 'runfield' && (secrets.RUNFIELD_USER || vars.RUNFIELD_USER) || '' }}
           RUNFIELD_PASSWORD: ${{ steps.params.outputs.backend == 'runfield' && secrets.RUNFIELD_PASSWORD || '' }}
-          RUNFIELD_SANDBOX_TTL_SECONDS: "7200"
+          RUNFIELD_SANDBOX_TTL_SECONDS: "5400"
           YICLOUD_HARBOR_HOST: 10.254.73.22:8080
           YICLOUD_HARBOR_PROJECT: terminal-bench21
           YICLOUD_HARBOR_TLS_VERIFY: "0"
@@ -286,7 +286,7 @@ jobs:
           HARBOR_ONLINE_ANALYSIS: "1"
           HARBOR_ANALYZER_ENABLED: "1"
           HARBOR_ZELLIJ_KEEP_ON_FAILURE: "0"
-          BENCHMARK_TIMEOUT: 450m
+          BENCHMARK_TIMEOUT: ${{ steps.params.outputs.backend == 'runfield' && '180m' || '450m' }}
         run: |
           set -euo pipefail
           if [[ -z "$API_KEY" ]]; then
