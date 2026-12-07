@@ -174,6 +174,15 @@ def prepare_service_image(
                 )
                 expected_tag = target.tag(service.name, identity)
                 if existing["tag"] != expected_tag:
+                    existing = (
+                        registry.latest_image(
+                            service.name,
+                            single_service=len(bundle.services) == 1,
+                            preferred_tag=expected_tag,
+                        )
+                        or existing
+                    )
+                if existing["tag"] != expected_tag:
                     raise RuntimeError(
                         f"task image hash validation failed for task={bundle.task_identity} "
                         f"service={service.name}: selected {existing['tag_ref']}, "

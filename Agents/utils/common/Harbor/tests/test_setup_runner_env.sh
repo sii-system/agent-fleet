@@ -90,6 +90,7 @@ if [[ "${1:-}" == "venv" ]]; then
   rm -rf "$runner_dir"
   cp -a "$FAKE_RUNNER" "$runner_dir"
 elif [[ "${1:-}" == "pip" && "${2:-}" == "install" ]]; then
+  printf 'UV_DEFAULT_INDEX=%s UV_INDEX_URL=%s\n' "${UV_DEFAULT_INDEX:-}" "${UV_INDEX_URL:-}" >> "$UV_LOG"
   if [[ "${FAIL_PYPI_MIRROR:-0}" == "1" && -n "${UV_DEFAULT_INDEX:-}" ]]; then
     exit 43
   fi
@@ -124,6 +125,18 @@ HARBOR_RUNNER_UV_BIN="$FAKE_UV" \
 grep -q 'Python mirror failed; falling back to the upstream release' "$MIRROR_FALLBACK_LOG"
 [[ "$(grep -c "pip install --only-binary :all: --python $HOST_RUNNER/bin/python --requirement $HARBOR_DIR/runner-requirements.txt" "$UV_LOG")" -eq 2 ]]
 grep -q 'PyPI mirror failed; falling back to the upstream index' "$MIRROR_FALLBACK_LOG"
+
+rm -rf "$HOST_RUNNER"
+: > "$UV_LOG"
+UV_LOG="$UV_LOG" \
+FAKE_RUNNER="$FAKE_RUNNER" \
+UV_INDEX_URL="https://internal-pypi.example/simple" \
+HARBOR_RUNNER_IMAGE_DIR="$IMAGE_RUNNER" \
+HARBOR_RUNNER_HOST_DIR="$HOST_RUNNER" \
+HARBOR_RUNNER_UV_BIN="$FAKE_UV" \
+  "$HARBOR_DIR/setup_runner_env.sh"
+
+grep -qx 'UV_DEFAULT_INDEX= UV_INDEX_URL=https://internal-pypi.example/simple' "$UV_LOG"
 
 CUSTOM_RUNNER="$TMP_DIR/custom-runner"
 CUSTOM_HOST_RUNNER="$TMP_DIR/custom-host-runner"

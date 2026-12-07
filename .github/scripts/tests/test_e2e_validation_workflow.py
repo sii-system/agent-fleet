@@ -33,9 +33,61 @@ class E2eValidationWorkflowTest(unittest.TestCase):
         self.assertNotIn("skopeo", prereq)
         self.assertIn("harbor\" download", materialize["run"])
         self.assertIn("terminal-bench/terminal-bench-2-1", materialize["run"])
-        capacity = workflow_step(WORKFLOW, "Check host capacity")["run"]
-        self.assertIn("Runfield remote concurrency", capacity)
-        self.assertIn("e2e_worker_capacity.py", capacity)
+
+    def test_host_capacity_selects_runfield_workers_and_routes_docker_helper(self):
+        script = step_script(WORKFLOW, "Check host capacity")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            helper = root / ".github/scripts/e2e_worker_capacity.py"
+            helper.parent.mkdir(parents=True)
+            helper.write_text(
+                "import os, sys\n"
+                "from pathlib import Path\n"
+                "Path(os.environ['GITHUB_OUTPUT']).write_text("
+                "f'workers=docker-helper:{sys.argv[1:]}\\n')\n",
+                encoding="utf-8",
+            )
+            for backend, requested, expected in (
+                ("runfield", "", "workers=40"),
+                ("runfield", "16", "workers=16"),
+                ("docker", "6", "workers=docker-helper:['--requested', '6']"),
+            ):
+                with self.subTest(backend=backend, requested=requested):
+                    output = root / f"out-{backend}-{requested or 'default'}"
+                    result = subprocess.run(
+                        ["bash", "-c", script],
+                        cwd=root,
+                        env={
+                            **os.environ,
+                            "BACKEND": backend,
+                            "REQUESTED_WORKERS": requested,
+                            "GITHUB_OUTPUT": str(output),
+                        },
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(output.read_text().strip(), expected)
+
+            for invalid in ("0", "65", "abc"):
+                with self.subTest(invalid=invalid):
+                    output = root / f"out-invalid-{invalid}"
+                    result = subprocess.run(
+                        ["bash", "-c", script],
+                        cwd=root,
+                        env={
+                            **os.environ,
+                            "BACKEND": "runfield",
+                            "REQUESTED_WORKERS": invalid,
+                            "GITHUB_OUTPUT": str(output),
+                        },
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertFalse(output.exists())
 
     def test_full_task_timeouts_are_excluded_from_harbor_retries(self):
         env = workflow_step(WORKFLOW, "Run Harbor benchmark")["env"]

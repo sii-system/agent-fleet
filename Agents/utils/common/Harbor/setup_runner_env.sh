@@ -106,7 +106,7 @@ if ! UV_PYTHON_INSTALL_MIRROR="$HARBOR_RUNNER_PYTHON_MIRROR" \
     --python "$HARBOR_RUNNER_PYTHON_VERSION" \
     "$HARBOR_RUNNER_HOST_DIR"
 fi
-if [[ -z "${UV_DEFAULT_INDEX:-}" && -n "$HARBOR_RUNNER_PYPI_MIRROR" ]]; then
+if [[ -z "${UV_DEFAULT_INDEX:-}" && -z "${UV_INDEX_URL:-}" && -n "$HARBOR_RUNNER_PYPI_MIRROR" ]]; then
   if ! UV_LINK_MODE=copy UV_DEFAULT_INDEX="$HARBOR_RUNNER_PYPI_MIRROR" \
     "$HARBOR_RUNNER_UV_BIN" pip install \
       --only-binary :all: \

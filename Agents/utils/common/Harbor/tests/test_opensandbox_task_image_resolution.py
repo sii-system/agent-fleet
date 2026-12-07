@@ -417,9 +417,14 @@ class TaskImageResolutionTest(unittest.TestCase):
                         'main-' + identity[:20], '2026-09-02T00:00:00Z', 'b'
                     )]).encode()),
                 ]
-                with patch.object(manager.SkopeoPublisher, 'inspect_config', self.real_inspect_config), patch.object(
-                    image_registry.subprocess, 'run', return_value=Mock(returncode=0, stdout='{"config": {}}', stderr='')
-                ) as run, patch('sys.stderr', new_callable=io.StringIO) as stderr:
+                with (
+                    patch.object(image_registry.shutil, 'which', return_value='/usr/bin/skopeo'),
+                    patch.object(manager.SkopeoPublisher, 'inspect_config', self.real_inspect_config),
+                    patch.object(
+                        image_registry.subprocess, 'run', return_value=Mock(returncode=0, stdout='{"config": {}}', stderr='')
+                    ) as run,
+                    patch('sys.stderr', new_callable=io.StringIO) as stderr,
+                ):
                     image = self.prepare_image()
                 self.assertEqual(image['artifact_digest'], 'sha256:' + 'b' * 64)
                 self.credentials.assert_called_once_with(self.args.docker_config, self.args.registry)
@@ -504,7 +509,12 @@ class TaskImageResolutionTest(unittest.TestCase):
         target = manager.RegistryTarget('registry.example', 'test-project', self.task.name)
         publisher = manager.SkopeoPublisher(target, '', '', tls_verify=True)
         self.addCleanup(publisher.close)
-        with patch.object(image_registry.subprocess, 'run', return_value=Mock(returncode=0, stdout='{"config": {}}', stderr='')) as run:
+        with (
+            patch.object(image_registry.shutil, 'which', return_value='/usr/bin/skopeo'),
+            patch.object(
+                image_registry.subprocess, 'run', return_value=Mock(returncode=0, stdout='{"config": {}}', stderr='')
+            ) as run,
+        ):
             publisher.login()
             run.assert_not_called()
             self.real_inspect_config(publisher, 'registry.example/test-project/image:latest')
@@ -512,12 +522,38 @@ class TaskImageResolutionTest(unittest.TestCase):
             authfile = Path(command[command.index('--authfile') + 1])
             self.assertEqual(json.loads(authfile.read_text()), {'auths': {}})
 
+    def test_multi_tag_runfield_artifact_resolves_matching_content_tag(self):
+        self.args.validate_image_hash = True
+        self.args.require_prebuilt = True
+        self.identity.side_effect = self.real_identity
+        expected_tag = 'main-' + self.real_identity(self.environment)[:20]
+        # Older alias sorts lexicographically after expected_tag on the same artifact.
+        self.responses(
+            [
+                {
+                    'digest': 'sha256:' + 'b' * 64,
+                    'push_time': '2026-09-02T00:00:00Z',
+                    'tags': [
+                        {'name': 'main-ffffffffffffffffffff', 'push_time': '2026-09-02T00:00:00Z'},
+                        {'name': expected_tag, 'push_time': '2026-09-02T00:00:00Z'},
+                    ],
+                }
+            ]
+        )
+        image = self.prepare_image()
+        self.assertEqual(image['tag'], expected_tag)
+        self.assertEqual(image['artifact_digest'], 'sha256:' + 'b' * 64)
+        self.opener.open.assert_called_once()
+        self.build.assert_not_called()
+
     def test_inspect_config_falls_back_to_oci_http_bearer_without_skopeo(self):
         import hashlib
         from email.message import Message
 
         target = manager.RegistryTarget('registry.example:8080', 'test-project', self.task.name)
-        publisher = manager.SkopeoPublisher(target, 'fake-user', 'fake-password', tls_verify=False)
+        publisher = manager.SkopeoPublisher(
+            target, 'fake-user', 'fake-password', tls_verify=False, registry_type='runfield'
+        )
         self.addCleanup(publisher.close)
 
         config_bytes = json.dumps(
@@ -576,11 +612,38 @@ class TaskImageResolutionTest(unittest.TestCase):
         self.assertEqual(manifest_req.get_header('Authorization'), 'Bearer bearer-tok')
         self.assertEqual(blob_req.get_header('Authorization'), 'Bearer bearer-tok')
 
+    def test_inspect_config_http_fallback_preserves_https_for_harbor_when_tls_verify_disabled(self):
+        import hashlib
+
+        target = manager.RegistryTarget('harbor.example', 'test-project', self.task.name)
+        publisher = manager.SkopeoPublisher(
+            target, '', '', tls_verify=False, registry_type='harbor'
+        )
+        self.addCleanup(publisher.close)
+        config_bytes = json.dumps({'config': {'WorkingDir': '/work'}}).encode()
+        config_digest = 'sha256:' + hashlib.sha256(config_bytes).hexdigest()
+        manifest_bytes = json.dumps({'config': {'digest': config_digest}}).encode()
+        manifest_digest = 'sha256:' + hashlib.sha256(manifest_bytes).hexdigest()
+        opener = Mock()
+        opener.open.side_effect = [io.BytesIO(manifest_bytes), io.BytesIO(config_bytes)]
+        with (
+            patch.object(image_registry.shutil, 'which', return_value=None),
+            patch.object(image_registry, 'build_opener', return_value=opener),
+        ):
+            config = self.real_inspect_config(
+                publisher, f'harbor.example/test-project/{self.task.name}@{manifest_digest}'
+            )
+        self.assertEqual(config['working_dir'], '/work')
+        self.assertTrue(opener.open.call_args_list[0].args[0].full_url.startswith('https://harbor.example/v2/'))
+        self.assertTrue(opener.open.call_args_list[1].args[0].full_url.startswith('https://harbor.example/v2/'))
+
     def test_inspect_config_http_fallback_rejects_foreign_realm_and_bad_digest(self):
         from email.message import Message
 
         target = manager.RegistryTarget('registry.example:8080', 'test-project', self.task.name)
-        publisher = manager.SkopeoPublisher(target, 'fake-user', 'fake-password', tls_verify=False)
+        publisher = manager.SkopeoPublisher(
+            target, 'fake-user', 'fake-password', tls_verify=False, registry_type='runfield'
+        )
         self.addCleanup(publisher.close)
 
         bad_headers = Message()

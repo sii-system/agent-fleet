@@ -148,12 +148,22 @@ class SkopeoPublisher:
     """
 
     def __init__(
-        self, target: RegistryTarget, username: str, password: str, *, tls_verify: bool
+        self,
+        target: RegistryTarget,
+        username: str,
+        password: str,
+        *,
+        tls_verify: bool,
+        registry_type: str | None = None,
     ) -> None:
         self.target = target
         self.username = username
         self.password = password
         self.tls_verify = tls_verify
+        self.registry_type = (
+            registry_type
+            or os.environ.get("HARBOR_TASK_IMAGE_REGISTRY_TYPE", "harbor")
+        ).strip().lower()
         self._logged_in = False
         # `skopeo login` otherwise writes to the process-wide XDG runtime
         # auth.json. Batch prebuild has several independent publisher
@@ -380,7 +390,11 @@ class SkopeoPublisher:
 
     def _inspect_config_via_http(self, ref: str) -> dict[str, object]:
         registry, repository, reference = self._parse_registry_ref(ref)
-        scheme = "https" if self.tls_verify else "http"
+        scheme = (
+            "http"
+            if self.registry_type == "runfield" and not self.tls_verify
+            else "https"
+        )
         opener = self._http_opener()
         encoded_repo = quote(repository, safe="/")
         manifest_url = (
@@ -650,7 +664,11 @@ class RegistryClient:
             offset = next_offset
 
     def latest_image(
-        self, service: str, *, single_service: bool
+        self,
+        service: str,
+        *,
+        single_service: bool,
+        preferred_tag: str | None = None,
     ) -> dict[str, str] | None:
         candidates = []
         # Resolve all services against the same initial repository listing.
@@ -682,7 +700,7 @@ class RegistryClient:
                 timestamp = datetime.fromisoformat(pushed.replace("Z", "+00:00"))
                 if timestamp.tzinfo is None:
                     timestamp = timestamp.replace(tzinfo=timezone.utc)
-                return timestamp, name, artifact["digest"]
+                return timestamp, name == preferred_tag, name, artifact["digest"]
 
             selected = max(candidates, key=order)
         else:
