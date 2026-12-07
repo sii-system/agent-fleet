@@ -3,9 +3,9 @@
 This package implements Harbor's `BaseEnvironment` for Runfield. One Harbor trial
 owns one Sandbox, accessed exclusively through the public `sii-runfield`
 (`runfield`) async Python SDK against the Controller `sandbox-lifecycle/v1alpha1`
-API (either over a local `sandbox-client-proxy` Unix domain socket or direct
-HTTP/HTTPS). Agent Fleet prepares immutable task images; Controller selects and
-persists the owning Node; Node owns container lifecycle, image leases and native
+API through the SDK's bundled or explicitly configured client-host UDS proxy.
+Agent Fleet prepares immutable task images. The Controller selects the owning
+Node, which manages container lifecycle, image leases and native
 filesystem operations. The adapter never accesses Node hosts, Docker sockets,
 3FS, EROFS mounts, or lower directories directly.
 
@@ -13,8 +13,8 @@ The stable entrypoint is `runfield_sandbox:RunfieldSandboxEnvironment`.
 The shared backend selector resolves it when `HARBOR_ENVIRONMENT_TYPE=runfield`.
 Importing the adapter or running `preflight()` does not import `runfield` or
 open network sockets; `sii-runfield` is loaded lazily when a Controller
-operation runs, and all `RunfieldSandboxEnvironment` instances on the same
-asyncio event loop share one `runfield.SandboxClient` per transport key.
+operation runs. All `RunfieldSandboxEnvironment` instances on the same
+asyncio event loop share one `runfield.SandboxClient` per endpoint, credentials and transport settings.
 For launcher behavior, see [environment adapters](../../README.md).
 
 ## Prerequisites and configuration
@@ -49,22 +49,24 @@ TOTAL_WORKERS=1 HARBOR_N_CONCURRENT=1 \
 
 The endpoint must be an HTTP(S) origin without credentials, path, query or
 fragment. Plain HTTP requires explicit `RUNFIELD_CONTROLLER_ALLOW_INSECURE_HTTP=1`.
-HTTP clients do not inherit ambient proxy settings or follow redirects.
-This client has no credential/header injection setting; configure the service
-boundary accordingly before exposing it to untrusted networks.
+Set `RUNFIELD_USER` and `RUNFIELD_PASSWORD` together for HTTP Basic authentication
+on both runtime preflight and the SDK proxy's Controller connection. On runners
+with an HTTP proxy, include the Controller host in `NO_PROXY` and `no_proxy`.
+The pinned SDK uses UDS for every lifecycle operation. Runners previously
+configured with `RUNFIELD_CLIENT_PROXY_MODE=direct` should unset it.
 
 | Environment variable | Default | Meaning |
 | --- | --- | --- |
 | `RUNFIELD_CONTROLLER_ENDPOINT` | required | Public Controller origin |
 | `RUNFIELD_CONTROLLER_ALLOW_INSECURE_HTTP` | `0` | Explicitly allow plaintext HTTP |
 | `RUNFIELD_CLIENT_PROXY_SOCKET` | unset | Optional client-host `sandbox-client-proxy` UDS path |
-| `RUNFIELD_CLIENT_PROXY_MODE` | `auto` (`uds` when socket set) | SDK transport mode (`auto`, `uds`, or `direct`) |
+| `RUNFIELD_USER`, `RUNFIELD_PASSWORD` | unset | Controller Basic Auth pair |
 | `RUNFIELD_SANDBOX_TTL_SECONDS` | `7200` | Sandbox lease lifetime |
 | `RUNFIELD_SANDBOX_READY_TIMEOUT_SEC` | `300` | Wait for Sandbox readiness |
 | `RUNFIELD_SANDBOX_CLOSE_TIMEOUT_SEC` | `120` | Wait for terminal close |
 | `RUNFIELD_SANDBOX_REQUEST_TIMEOUT_SEC` | `15` | Control HTTP timeout, at most 60 seconds |
 | `RUNFIELD_SANDBOX_EXEC_TIMEOUT_SEC` | `3600` | Default command wait timeout |
-| `RUNFIELD_SANDBOX_EXEC_OUTPUT_LIMIT_BYTES` | `16777216` | Requested execution output bound |
+| `RUNFIELD_SANDBOX_EXEC_OUTPUT_LIMIT_BYTES` | `2097152` | Requested execution output bound |
 | `RUNFIELD_SANDBOX_TRANSFER_MAX_BYTES` | `536870912` | Adapter transfer bound |
 | `RUNFIELD_SANDBOX_TRANSFER_TIMEOUT_SEC` | `1800` | Archive HTTP timeout; service deadlines also apply |
 
@@ -80,11 +82,10 @@ inputs are copied into the Sandbox; they are not live host mounts. Writable
 mount declarations are accepted only for Harbor's managed `/logs/agent`,
 `/logs/artifacts` and `/logs/verifier` outputs.
 
-The adapter currently submits `shared/v1` with zero task resource quotas and
-warns when a task requests CPU, memory or storage limits. The deployment must
-support that policy; Nodes supporting only `unrestricted/v1` are incompatible
-with the unmodified adapter. Resource capability flags do not imply that this
-version enforces task quotas.
+The adapter uses the SDK container defaults of 2 CPUs and 8 GiB memory.
+Harbor logs a warning when a task specifies its own resource limits.
+Create and exec preserve the image's OCI working directory unless Harbor
+supplies a working directory for the command.
 
 Initial networking selects `bridge` for public-network tasks and `none`
 otherwise. Network allowlists are a temporary compatibility path: requested

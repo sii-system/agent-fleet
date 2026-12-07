@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import sys
 import unittest
@@ -36,6 +37,7 @@ class _Opener:
     def open(self, request, timeout):
         assert request.full_url == "http://controller/v1alpha1/status"
         assert timeout == 15
+        self.request = request
         return _Response(self.payload)
 
 
@@ -65,6 +67,33 @@ def _status(*runtimes):
 
 
 class RunfieldRuntimePreflightTests(unittest.TestCase):
+    def test_sends_basic_auth_without_embedding_credentials_in_url(self):
+        opener = _Opener(_status())
+        message = validate_runfield_agent_runtime(
+            {
+                "RUNFIELD_CONTROLLER_ENDPOINT": "http://controller",
+                "RUNFIELD_USER": "nightly",
+                "RUNFIELD_PASSWORD": "secret",
+            },
+            opener=opener,
+        )
+        expected = base64.b64encode(b"nightly:secret").decode("ascii")
+        self.assertEqual(
+            opener.request.get_header("Authorization"), f"Basic {expected}"
+        )
+        self.assertNotIn("nightly", opener.request.full_url)
+        self.assertIn("native archive transfer", message)
+
+    def test_rejects_partial_controller_credentials(self):
+        with self.assertRaisesRegex(ValueError, "must be set together"):
+            validate_runfield_agent_runtime(
+                {
+                    "RUNFIELD_CONTROLLER_ENDPOINT": "http://controller",
+                    "RUNFIELD_USER": "nightly",
+                },
+                opener=object(),
+            )
+
     def test_native_archive_support_is_required_without_guest_fallback(self):
         payload = _status({"agent": "pi", "version": "1.3.0"})
         payload["result"]["nodes"][0]["status"]["capabilities"].pop("archive_transfer")
