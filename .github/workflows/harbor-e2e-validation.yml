@@ -13,7 +13,7 @@ name: Harbor Terminal-Bench 2.1 Nightly
         default: claude-code
         type: string
       workers:
-        description: Concurrency; empty uses RUNFIELD_NIGHTLY_WORKERS or 12
+        description: Concurrency; empty uses RUNFIELD_NIGHTLY_WORKERS or 40
         required: false
         type: string
       backend:
@@ -124,11 +124,11 @@ jobs:
         id: capacity
         env:
           BACKEND: ${{ inputs.backend || 'runfield' }}
-          REQUESTED_WORKERS: ${{ inputs.workers || (((inputs.backend || 'runfield') == 'runfield') && (vars.RUNFIELD_NIGHTLY_WORKERS || '12')) || '' }}
+          REQUESTED_WORKERS: ${{ inputs.workers || (((inputs.backend || 'runfield') == 'runfield') && (vars.RUNFIELD_NIGHTLY_WORKERS || '40')) || '' }}
         run: |
           set -euo pipefail
           if [[ "${BACKEND:-runfield}" == "runfield" ]]; then
-            workers="${REQUESTED_WORKERS:-12}"
+            workers="${REQUESTED_WORKERS:-40}"
             if [[ ! "$workers" =~ ^[1-9][0-9]*$ ]] || (( workers > 64 )); then
               echo "::error::Runfield workers must be an integer between 1 and 64" >&2
               exit 1
