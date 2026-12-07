@@ -282,7 +282,7 @@ jobs:
           ZELLIJ_SESSION_NAME: ${{ steps.params.outputs.run_id }}
           HARBOR_TIMEOUT_MULTIPLIER: "1.0"
           HARBOR_AGENT_SETUP_TIMEOUT_MULTIPLIER: "2.0"
-          HARBOR_RETRY_EXCLUDE_EXCEPTIONS: RewardFileNotFoundError,RewardFileEmptyError,VerifierOutputParseError,AgentSetupTimeoutError
+          HARBOR_RETRY_EXCLUDE_EXCEPTIONS: RewardFileNotFoundError,RewardFileEmptyError,VerifierOutputParseError,AgentSetupTimeoutError,AgentTimeoutError,VerifierTimeoutError
           HARBOR_ONLINE_ANALYSIS: "1"
           HARBOR_ANALYZER_ENABLED: "1"
           HARBOR_ZELLIJ_KEEP_ON_FAILURE: "0"
@@ -331,40 +331,60 @@ jobs:
           command=(scripts/run_fleet.sh --taskset "$taskset" --agent "$AGENT" --workers "$WORKERS")
           command+=(--task "$TASKS")
 
+          # Foreground start.sh kills its session on TERM/HUP. Detach the panes
+          # so interrupting this wait leaves their shutdown to Clean up.
           timeout_marker="${RUNNER_TEMP}/harbor-benchmark-timeout"
           rm -f "$timeout_marker"
           status=0
-          timeout --signal=TERM --kill-after=5m "$BENCHMARK_TIMEOUT" \
-            bash -c '
-              marker="$1"
-              shift
-              child=""
-              trap '\''touch "$marker"; [[ -z "$child" ]] || kill -TERM "$child" 2>/dev/null || true'\'' TERM
-              "$@" &
-              child=$!
-              child_status=0
-              while kill -0 "$child" 2>/dev/null; do
-                wait "$child" || child_status=$?
+          timeout --kill-after=5m "$BENCHMARK_TIMEOUT" bash -euo pipefail -c '
+            marker="$1"
+            shift
+            trap '\''touch "$marker"; exit 143'\'' TERM
+            runtime="${RUNTIME_DIR:-$OUTPUT_PATH/runtime/$AGENT}"
+            export HARBOR_ANALYZER_SUPERVISOR_ID_FILE="${HARBOR_ANALYZER_SUPERVISOR_ID_FILE:-$runtime/harbor-analyzer-supervisor.identity}"
+            export HARBOR_BENCHMARK_EXIT_FILE="${HARBOR_BENCHMARK_EXIT_FILE:-$runtime/harbor-benchmark.exit}"
+            "$@" --detach
+            while zellij --session "$ZELLIJ_SESSION_NAME" action query-tab-names >/dev/null 2>&1; do
+              sleep 2
+            done
+
+            # The detached supervisor publishes the joint summary after the panes exit.
+            if [[ -s "$HARBOR_ANALYZER_SUPERVISOR_ID_FILE" ]]; then
+              source Agents/utils/common/Harbor/env/lifecycle.sh
+              supervisor=$(harbor_identity_file_value "$HARBOR_ANALYZER_SUPERVISOR_ID_FILE" pid)
+              while harbor_analyzer_supervisor_pid_matches_run "$supervisor" &&
+                    [[ "$(ps -o stat= -p "$supervisor")" != Z* ]]; do
+                sleep 1
               done
-              exit "$child_status"
-            ' bash "$timeout_marker" \
-            script -e -q -c "$(printf '%q ' "${command[@]}")" /dev/null || status=$?
+            fi
+            if [[ -f "$OUTPUT_PATH/summary.txt" ]]; then
+              cat "$OUTPUT_PATH/summary.txt"
+            fi
+            if [[ "$HARBOR_ENVIRONMENT_TYPE" == docker ]]; then
+              [[ -s "$HARBOR_BENCHMARK_EXIT_FILE" ]]
+              exit "$(cat "$HARBOR_BENCHMARK_EXIT_FILE")"
+            fi
+            [[ -s "$OUTPUT_PATH/summary.txt" ]]
+          ' bash "$timeout_marker" "${command[@]}" || status=$?
           if [[ -f "$timeout_marker" ]]; then
             echo "::error::Harbor exceeded its $BENCHMARK_TIMEOUT benchmark budget"
-            # Stop detached workers before health evaluation and artifact staging.
-            zellij kill-session "$ZELLIJ_SESSION_NAME" >/dev/null 2>&1 || true
+            rm -f "$timeout_marker"
           fi
-          rm -f "$timeout_marker"
           printf 'status=%s\n' "$status" >> "$GITHUB_OUTPUT"
           printf 'Harbor exit status: %s\n' "$status"
 
       - name: Clean up
         if: always()
         env:
+          OUTPUT_PATH: ${{ steps.params.outputs.output_path }}
           ZELLIJ_SESSION_NAME: ${{ steps.params.outputs.run_id }}
         run: |
           set -euo pipefail
-          # The run step pinned this name; Harbor's own default contains no RUN_ID.
+          [[ -n "${ZELLIJ_SESSION_NAME:-}" ]] || exit 0
+          drain_status=0
+          if [[ -d "${OUTPUT_PATH:-}" ]]; then
+            python3 .github/scripts/harbor_e2e_drain.py || drain_status=$?
+          fi
           zellij kill-session "$ZELLIJ_SESSION_NAME" >/dev/null 2>&1 || true
           zellij delete-session "$ZELLIJ_SESSION_NAME" >/dev/null 2>&1 || true
           # Deliberately no container pruning. `docker container prune` removes
@@ -376,6 +396,7 @@ jobs:
           # its own trial containers; leftovers are an operator concern, not
           # something this job should guess at on a shared host.
           docker ps -a --format '{{.Names}}\t{{.Status}}' 2>/dev/null | head -20 || true
+          exit "$drain_status"
 
       - name: Repair Harbor artifact permissions
         id: permissions

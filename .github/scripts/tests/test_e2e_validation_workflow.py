@@ -1,6 +1,9 @@
 import os
+import signal
 import subprocess
+import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -33,6 +36,125 @@ class E2eValidationWorkflowTest(unittest.TestCase):
         capacity = workflow_step(WORKFLOW, "Check host capacity")["run"]
         self.assertIn("Runfield remote concurrency", capacity)
         self.assertIn("e2e_worker_capacity.py", capacity)
+
+    def test_full_task_timeouts_are_excluded_from_harbor_retries(self):
+        env = workflow_step(WORKFLOW, "Run Harbor benchmark")["env"]
+        excluded = env["HARBOR_RETRY_EXCLUDE_EXCEPTIONS"].split(",")
+        self.assertIn("AgentTimeoutError", excluded)
+        self.assertIn("VerifierTimeoutError", excluded)
+
+    @unittest.skipUnless(sys.platform == "linux", "requires Linux process identities")
+    def test_cleanup_waits_for_this_runs_sandbox_before_killing_session(self):
+        cleanup = workflow_step(WORKFLOW, "Clean up")
+        run_env = workflow_step(WORKFLOW, "Run Harbor benchmark")["env"]
+        self.assertEqual(cleanup["if"], "always()")
+        for key in ("ZELLIJ_SESSION_NAME", "OUTPUT_PATH"):
+            self.assertEqual(cleanup["env"][key], run_env[key])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            output = root / "run"
+            other = root / "run-other"
+            output.mkdir()
+            other.mkdir()
+            cli = root / "harbor"
+            cli.write_text(
+                "import os, signal, time\n"
+                "from pathlib import Path\n"
+                "output = Path(os.environ['OUTPUT_PATH'])\n"
+                "def close(*_):\n"
+                "    time.sleep(0.2)\n"
+                "    (output / 'closed').touch()\n"
+                "    raise SystemExit(0)\n"
+                "signal.signal(signal.SIGTERM, close)\n"
+                "(output / 'ready').touch()\n"
+                "signal.pause()\n"
+            )
+            worker = root / "run_harbor_worker.sh"
+            worker.write_text(
+                "set -euo pipefail\n"
+                "trap 'exit 0' TERM\n"
+                '"$@"\n'
+                'touch "$OUTPUT_PATH/claimed-again"\n'
+            )
+            zellij = root / "zellij"
+            zellij.write_text(
+                "#!/bin/bash\nset -euo pipefail\n"
+                'if [[ "$1" == kill-session && ! -f "$OUTPUT_PATH/closed" ]]; then\n'
+                '  echo "sandbox still open" >> "$EVENTS"\n'
+                'fi\nprintf "%s %s\\n" "$@" >> "$EVENTS"\n'
+            )
+            zellij.chmod(0o755)
+            docker = root / "docker"
+            docker.write_text("#!/bin/bash\nset -euo pipefail\nexit 0\n")
+            docker.chmod(0o755)
+            env = {**os.environ, "OUTPUT_PATH": str(output),
+                   "ZELLIJ_SESSION_NAME": "session", "EVENTS": str(root / "events"),
+                   "PATH": f"{root}:{os.environ['PATH']}"}
+            worker_env = {**env, "RUN_ID": "session"}
+            command = [sys.executable, str(cli), "run"]
+            with (
+                subprocess.Popen(["bash", str(worker), *command], env=worker_env, start_new_session=True) as pane,
+                subprocess.Popen(command, env={**worker_env, "OUTPUT_PATH": str(other)}) as unrelated,
+            ):
+                try:
+                    deadline = time.monotonic() + 5
+                    while not all((path / "ready").exists() for path in (output, other)):
+                        self.assertLess(time.monotonic(), deadline)
+                        time.sleep(0.02)
+                    subprocess.run(["bash", "-c", cleanup["run"]], cwd=ROOT, env=env,
+                                   check=True, capture_output=True, timeout=10)
+                    self.assertEqual(pane.wait(timeout=1), 0)
+                    self.assertFalse((output / "claimed-again").exists())
+                    self.assertIsNone(unrelated.poll())
+                    self.assertFalse((other / "closed").exists())
+                    self.assertEqual((root / "events").read_text().splitlines(),
+                                     ["kill-session session", "delete-session session"])
+                finally:
+                    try:
+                        os.killpg(pane.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    unrelated.kill()
+
+    def test_detached_benchmark_reports_exit_or_timeout_and_leaves_teardown_to_cleanup(self):
+        run = step_script(WORKFLOW, "Run Harbor benchmark")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            launcher = root / "scripts/run_fleet.sh"
+            launcher.parent.mkdir()
+            launcher.write_text(
+                "#!/bin/bash\nset -euo pipefail\n"
+                '[[ "${!#}" == --detach ]]\n'
+                'mkdir -p "$(dirname "$HARBOR_BENCHMARK_EXIT_FILE")"\n'
+                'echo 124 > "$HARBOR_BENCHMARK_EXIT_FILE"\n'
+            )
+            launcher.chmod(0o755)
+            zellij = root / "zellij"
+            zellij.write_text(
+                "#!/bin/bash\nset -euo pipefail\n"
+                'echo "$*" >> "$RUNNER_TEMP/actions"\n'
+                '[[ "$ACTIVE" == 1 ]]\n'
+            )
+            zellij.chmod(0o755)
+            for active in ("0", "1"):
+                with self.subTest(active=active):
+                    result = subprocess.run(
+                        ["bash", "-c", run], cwd=root, capture_output=True, text=True,
+                        check=True, timeout=5, env={
+                            **os.environ, "PATH": f"{root}:{os.environ['PATH']}",
+                            "API_KEY": "fake-key", "BASE_URL_RAW": "https://gateway.invalid",
+                            "OPIK_URL": "", "AGENT": "claude-code", "TASKS": "fix-git",
+                            "WORKERS": "1", "HARBOR_ENVIRONMENT_TYPE": "docker",
+                            "OUTPUT_PATH": tmp, "ZELLIJ_SESSION_NAME": "session",
+                            "RUNNER_TEMP": tmp, "GITHUB_OUTPUT": str(root / "output"),
+                            "ACTIVE": active, "BENCHMARK_TIMEOUT": "0.5s",
+                        },
+                    )
+                    self.assertEqual((root / "output").read_text(), "status=124\n")
+                    self.assertEqual("exceeded" in result.stdout, active == "1")
+                    self.assertNotIn("kill-session", (root / "actions").read_text())
+                    (root / "output").unlink()
 
     def test_schedule_and_image_sync_share_the_same_supported_task_set(self):
         image_workflow = ROOT / ".github/workflows/harbor-terminalbench-images.yml"
