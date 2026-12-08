@@ -22,6 +22,7 @@ from harbor.environments.capabilities import (
 from .client import RunfieldControllerClient
 from .execution import RunfieldExecutionMixin
 from .lifecycle import RunfieldLifecycleMixin
+from .toolkits import parse_toolkits
 from .transfer import RunfieldTransferMixin
 
 _DIGEST_REFERENCE = re.compile(
@@ -68,6 +69,7 @@ class RunfieldSandboxEnvironment(
         self,
         *args: Any,
         image_ref: str | None = None,
+        toolkits: list[str] | str | None = None,
         bundle_manifest_path: str | None = None,
         endpoint: str | None = None,
         ttl_seconds: int | str | None = None,
@@ -84,6 +86,9 @@ class RunfieldSandboxEnvironment(
         **kwargs: Any,
     ) -> None:
         self._image_ref_override = (image_ref or "").strip()
+        self._toolkits = parse_toolkits(
+            os.environ.get("RUNFIELD_TOOLKITS", "") if toolkits is None else toolkits
+        )
         self._bundle_manifest_path = (
             bundle_manifest_path
             or os.environ.get("HARBOR_OPENSANDBOX_BUNDLE_MANIFEST", "")

@@ -1,4 +1,4 @@
-"""Map Harbor lifecycle calls to Runfield create/wait_ready/close operations."""
+"""Map Harbor lifecycle calls to Runfield create, wait_ready, and close operations."""
 
 from __future__ import annotations
 
@@ -19,6 +19,7 @@ class RunfieldLifecycleMixin:
         return "harbor-sandbox-" + hashlib.sha256(material.encode()).hexdigest()[:40]
 
     def _create_spec(self) -> dict[str, Any]:
+        """Build the create spec with Toolkit digests in the caller-provided order."""
         spec: dict[str, Any] = {
             "request_id": self._sandbox_request_id(),
             "image": self._image_ref,
@@ -39,6 +40,8 @@ class RunfieldLifecycleMixin:
                 "fallback": "none",
             },
         }
+        if self._toolkits:
+            spec["toolkits"] = list(self._toolkits)
         if self._network_mode != "none":
             spec["network_mode"] = self._network_mode
         return spec

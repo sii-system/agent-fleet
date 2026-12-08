@@ -153,6 +153,7 @@ class AgentFleetPiTests(unittest.TestCase):
             asyncio.run(agent.install(object()))
 
         command = str(agent.agent_commands[-1]["command"])
+        self.assertIn("shared_runtime=/opt/runfield/toolkits/pi", command)
         self.assertIn("shared_required=1", command)
         self.assertIn("required shared Pi runtime is unavailable", command)
         self.assertLess(
@@ -196,6 +197,7 @@ class AgentFleetPiTests(unittest.TestCase):
             self.assertEqual(exec_calls, [])
             self.assertEqual(len(agent.agent_commands), 1)
             wrapped_cmd = str(agent.agent_commands[0]["command"])
+            self.assertIn("shared_runtime=/opt/runfield/toolkits/pi", wrapped_cmd)
             self.assertIn("pi_version=1.3.0", wrapped_cmd)
             self.assertIn(
                 'mkdir -p /installed-agent "$HOME/.local/bin" "$HOME/.pi/agent"',
@@ -232,13 +234,14 @@ class AgentFleetPiTests(unittest.TestCase):
             (runtime_root / "VERSION").write_text("1.3.0\n", encoding="utf-8")
             fake_home = Path(tmpdir) / "home"
             fake_installed = Path(tmpdir) / "installed-agent"
-            bootstrap = agent._shared_runtime_bootstrap_command().replace(
-                "/installed-agent", shlex.quote(str(fake_installed))
+            bootstrap = (
+                agent._shared_runtime_bootstrap_command()
+                .replace("/installed-agent", shlex.quote(str(fake_installed)))
+                .replace("/opt/runfield/toolkits/pi", shlex.quote(str(runtime_root)))
             )
             env = {
                 **os.environ,
                 "HOME": str(fake_home),
-                "PI_SHARED_RUNTIME_DIR": str(runtime_root),
                 "PI_MODELS_CONFIG": '{"models":1}',
                 "PI_SETTINGS_CONFIG": '{"settings":2}',
             }

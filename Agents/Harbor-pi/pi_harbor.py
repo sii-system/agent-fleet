@@ -1,4 +1,4 @@
-"""Harbor Pi adapter backed by Agent Fleet's pinned, cache-first runtime."""
+"""Run the pinned Pi runtime from a Runfield Toolkit or the prepared cache."""
 
 from __future__ import annotations
 
@@ -24,9 +24,8 @@ class AgentFleetPi(Pi):
     Harbor's built-in Pi integration installs the upstream package through nvm
     for every fresh task image. Agent Fleet instead prepares a pinned,
     fully-installed Pi runtime and a portable Node runtime once on the runner.
-    When ``HARBOR_BACKEND_PREINSTALLED_AGENTS=1`` (Runfield's deployment-owned
-    Toolkit EROFS layer, already verified across all ready Nodes before batch
-    launch), ``setup()`` defers container setup to an inline shell bootstrap
+    When ``HARBOR_BACKEND_PREINSTALLED_AGENTS=1`` (the Runfield request attaches
+    the agent Toolkit), ``setup()`` defers container setup to an inline shell bootstrap
     inside ``run()``, eliminating per-trial setup RPCs and redundant Node V8
     cold starts. Other environments retain the immutable archive fallback and
     never resolve npm dependencies inside the benchmark container.
@@ -61,11 +60,12 @@ class AgentFleetPi(Pi):
         await super().setup(environment)
 
     def _shared_runtime_bootstrap_command(self) -> str:
+        """Verify the attached runtime and link its executables before the first Pi command."""
         version = str(self.version() or os.environ.get("PI_VERSION", "0.81.1"))
         version_q = shlex.quote(version)
         return (
             f"pi_version={version_q}; "
-            'shared_runtime="${PI_SHARED_RUNTIME_DIR:-/opt/agent-fleet/runtime/pi}"; '
+            "shared_runtime=/opt/runfield/toolkits/pi; "
             'mkdir -p /installed-agent "$HOME/.local/bin" "$HOME/.pi/agent" || exit $?; '
             'mkdir -p "/logs/agent" 2>/dev/null || echo "cannot create /logs/agent; pi log capture disabled" >&2; '
             'if [ -x "$shared_runtime/bin/node" ] && [ -x "$shared_runtime/bin/pi" ] && '
@@ -89,6 +89,11 @@ class AgentFleetPi(Pi):
             if os.environ.get("HARBOR_BACKEND_PREINSTALLED_AGENTS") == "1"
             else "0"
         )
+        shared_runtime = (
+            "/opt/runfield/toolkits/pi"
+            if shared_required == "1"
+            else '"${PI_SHARED_RUNTIME_DIR:-/opt/agent-fleet/runtime/pi}"'
+        )
         await self.exec_as_agent(
             environment,
             command=(
@@ -96,7 +101,7 @@ class AgentFleetPi(Pi):
                 'export PATH="$HOME/.local/bin:$PATH"; '
                 f"pi_version={version_q}; "
                 f"shared_required={shared_required}; "
-                'shared_runtime="${PI_SHARED_RUNTIME_DIR:-/opt/agent-fleet/runtime/pi}"; '
+                f"shared_runtime={shared_runtime}; "
                 'cache_dir="${PI_CACHE_DIR:-/opt/tb-opik/python-wheels}"; '
                 'pi_runtime_tar="${PI_RUNTIME_TAR_PATH:-$cache_dir/pi-runtime-${pi_version}.tar.gz}"; '
                 'node_tar="${PI_NODE_RUNTIME_PATH:-$cache_dir/pi-node-runtime.tar.gz}"; '

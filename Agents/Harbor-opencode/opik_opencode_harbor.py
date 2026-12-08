@@ -263,7 +263,7 @@ class OpikOpenCodeHarbor(OpenCode):
                 environment,
                 command=(
                     "set -euo pipefail; "
-                    "runtime=/opt/agent-fleet/runtime/opencode; "
+                    "runtime=/opt/runfield/toolkits/opencode; "
                     f"expected={shlex.quote(version)}; "
                     "[ -f \"$runtime/VERSION\" ] "
                     "&& [ \"$(cat \"$runtime/VERSION\")\" = \"$expected\" ] "

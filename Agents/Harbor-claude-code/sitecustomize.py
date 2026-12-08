@@ -313,7 +313,7 @@ def _patch_claude_code_realtime_hooks() -> None:
                 environment,
                 command=(
                     "set -euo pipefail; "
-                    "runtime=/opt/agent-fleet/runtime/claude-code; "
+                    "runtime=/opt/runfield/toolkits/claude-code; "
                     f"expected={shlex.quote(version)}; "
                     "[ -f \"$runtime/VERSION\" ] "
                     "&& [ \"$(cat \"$runtime/VERSION\")\" = \"$expected\" ] "

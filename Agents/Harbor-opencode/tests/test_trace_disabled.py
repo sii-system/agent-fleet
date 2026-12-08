@@ -168,7 +168,7 @@ class OpenCodeTraceDisabledTests(unittest.TestCase):
 
         self.assertEqual(len(agent.agent_commands), 1)
         command = str(agent.agent_commands[0]["command"])
-        self.assertIn("/opt/agent-fleet/runtime/opencode", command)
+        self.assertIn("/opt/runfield/toolkits/opencode", command)
         self.assertIn("expected=1.19.5", command)
         self.assertNotIn("npm install", command)
         self.assertEqual(agent.root_commands, [])

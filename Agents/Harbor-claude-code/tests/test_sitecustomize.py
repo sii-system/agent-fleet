@@ -206,7 +206,7 @@ class ClaudeCommandPatchTest(unittest.TestCase):
             module._patch_claude_code_realtime_hooks()
             agent = FakeClaudeCode()
             agent._extra_env = {"CC_OPIK_ENABLE_HOOK": "false"}
-            instruction = "line one: ' --print -- ' $HOME $(false)\n第二行\n"
+            instruction = "line one: ' --print -- ' $HOME $(false)\nline two\n"
             asyncio.run(agent.run(instruction, object(), object()))
 
         stage, launch = captured
@@ -331,7 +331,7 @@ class ClaudeInstallCommandTest(unittest.TestCase):
             asyncio.run(agent.install(object()))
 
         self.assertEqual(len(captured), 1)
-        self.assertIn("/opt/agent-fleet/runtime/claude-code", captured[0])
+        self.assertIn("/opt/runfield/toolkits/claude-code", captured[0])
         self.assertIn("expected=2.1.90", captured[0])
         self.assertNotIn("npm install", captured[0])
 

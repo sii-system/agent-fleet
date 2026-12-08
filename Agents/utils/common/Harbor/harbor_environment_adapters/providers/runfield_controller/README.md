@@ -28,12 +28,26 @@ mutable tags and local Docker builds are rejected. Image precedence is the
 `bundle_manifest_path` or `HARBOR_OPENSANDBOX_BUNDLE_MANIFEST`, then
 `task.environment.docker_image`.
 
-Every schedulable ready Node must advertise `capabilities.archive_transfer:
-true`. For Pi, Claude Code and OpenCode, batch preflight additionally requires
-the selected exact `PI_VERSION`, `CLAUDE_CODE_VERSION` or `OPENCODE_VERSION` in
-`capabilities.agent_runtimes` on every ready Node. Agent runtimes are supplied
-by the deployment's Toolkit; this backend does not upload per-trial agent
-runtime caches. Preflight failure stops launch, without a guest-exec fallback.
+### Request-scoped Agent Toolkits
+
+Obtain a published OCI digest for Pi, Claude Code, or OpenCode from the
+Toolkit publisher. The Runfield account needs permission to pull it. Set
+`RUNFIELD_TOOLKITS` to an ordered JSON array of up to eight
+`registry/repository@sha256:<64-hex-digest>` references. A Harbor trial can
+override the default list with `environment.kwargs.toolkits`
+(CLI: `--ek 'toolkits=[...]'`).
+When changing versions, set the corresponding agent version variable or
+`agent.kwargs.version` for that trial. Custom agents without Toolkit
+dependencies can omit the setting.
+
+Batch preflight checks the digest syntax, pinned agent version, and native
+archive support. At create time, Runfield verifies Registry access and
+selects a container Node that supports `toolkit-lowers`. Ordinary tenants
+can use `pool-container` without a Node-level `agent_runtimes` entry.
+
+The agent install hooks read `VERSION` and check for executable `bin/node`
+and the agent entry point (`bin/pi`, `bin/claude`, or `bin/opencode`) under
+`/opt/runfield/toolkits/<agent>/`. Fleet skips per-trial agent cache uploads.
 
 Configure the shared launcher, for example:
 
@@ -41,16 +55,19 @@ Configure the shared launcher, for example:
 HARBOR_ENVIRONMENT_TYPE=runfield \
 RUNFIELD_CONTROLLER_ENDPOINT=https://controller.example \
 RUNFIELD_CLIENT_PROXY_SOCKET=/run/runfield/client-proxy.sock \
-AGENT=pi PI_VERSION=1.3.0 \
+RUNFIELD_TOOLKITS='["registry.example/tools/claude-code@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]' \
+AGENT=claude-code CLAUDE_CODE_VERSION=2.1.90 \
 DATASET_NAME=auto DATASET_PATH=/absolute/path/to/tasks \
 TOTAL_WORKERS=1 HARBOR_N_CONCURRENT=1 \
   bash Agents/utils/common/Harbor/start.sh
 ```
 
+Replace the example digest with the reference from the Toolkit publisher.
+
 The endpoint must be an HTTP(S) origin without credentials, path, query or
 fragment. Plain HTTP requires explicit `RUNFIELD_CONTROLLER_ALLOW_INSECURE_HTTP=1`.
 Set `RUNFIELD_USER` and `RUNFIELD_PASSWORD` together for HTTP Basic authentication
-on both runtime preflight and the SDK proxy's Controller connection. On runners
+on both batch preflight and the SDK proxy's Controller connection. On runners
 with an HTTP proxy, include the Controller host in `NO_PROXY` and `no_proxy`.
 The pinned SDK uses UDS for every lifecycle operation.
 
@@ -60,6 +77,7 @@ The pinned SDK uses UDS for every lifecycle operation.
 | `RUNFIELD_CONTROLLER_ALLOW_INSECURE_HTTP` | `0` | Explicitly allow plaintext HTTP |
 | `RUNFIELD_CLIENT_PROXY_SOCKET` | unset | Optional client-host `sandbox-client-proxy` UDS path |
 | `RUNFIELD_USER`, `RUNFIELD_PASSWORD` | unset | Controller Basic Auth pair |
+| `RUNFIELD_TOOLKITS` | unset | Ordered JSON array of Toolkit digests |
 | `RUNFIELD_SANDBOX_TTL_SECONDS` | `7200` | Sandbox lease lifetime |
 | `RUNFIELD_SANDBOX_READY_TIMEOUT_SEC` | `300` | Wait for Sandbox readiness |
 | `RUNFIELD_SANDBOX_CLOSE_TIMEOUT_SEC` | `120` | Wait for terminal close |
