@@ -1,6 +1,4 @@
-"""验证 OpenCode 的工具层激活及无追踪运行行为。
-
-Tests for OpenCode behavior when tracing is disabled."""
+"""Tests for OpenCode behavior when tracing is disabled."""
 
 from __future__ import annotations
 

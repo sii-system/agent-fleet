@@ -28,23 +28,25 @@ mutable tags and local Docker builds are rejected. Image precedence is the
 `bundle_manifest_path` or `HARBOR_OPENSANDBOX_BUNDLE_MANIFEST`, then
 `task.environment.docker_image`.
 
-### 请求级 Agent Toolkit
+### Request-scoped Agent Toolkits
 
-Pi、Claude Code 和 OpenCode 的发布方按 [Runfield Toolkit 规范][publish]
-提供已经就绪且调用账号有权拉取的 OCI 摘要。配置 `RUNFIELD_TOOLKITS` 为有序 JSON 数组，
-最多八个 `registry/repository@sha256:…` 引用。单个 Harbor trial 可通过
-`environment.kwargs.toolkits` 传入列表（CLI 参数为 `--ek 'toolkits=[...]'`）
-来覆盖环境默认值。更换 Agent 版本时同步设置对应的版本变量，或为单个 trial 设置
-`agent.kwargs.version`。没有 Toolkit 依赖的自定义 Agent 可省略该设置。
+Obtain a published OCI digest for Pi, Claude Code, or OpenCode from the
+Toolkit publisher. The Runfield account needs permission to pull it. Set
+`RUNFIELD_TOOLKITS` to an ordered JSON array of up to eight
+`registry/repository@sha256:…` references. A Harbor trial can override the
+default list with `environment.kwargs.toolkits` (CLI: `--ek 'toolkits=[...]'`).
+When changing versions, set the corresponding agent version variable or
+`agent.kwargs.version` for that trial. Custom agents without Toolkit
+dependencies can omit the setting.
 
-批前检查校验摘要格式、Agent 的精确版本设置和原生归档能力。Controller 在 create 时按
-`toolkits` 检查 Registry 权限，并选择支持 `toolkit-lowers` 的容器 Node。
-普通租户可通过 `pool-container` 启动，无需节点级 `agent_runtimes`。
-创建完成后，Agent 安装钩子从 `/opt/runfield/toolkits/<agent>/` 加载运行时，
-检查 `VERSION` 和可执行的 `bin/node` 及 Agent 入口
-（`bin/pi`、`bin/claude` 或 `bin/opencode`）。Fleet 跳过逐试验的 Agent 缓存上传。
+Batch preflight checks the digest syntax, pinned agent version, and native
+archive support. At create time, Runfield verifies Registry access and
+selects a container Node that supports `toolkit-lowers`. Ordinary tenants
+can use `pool-container` without a Node-level `agent_runtimes` entry.
 
-[publish]: https://github.com/sii-system/runfield/blob/main/docs/user_guide/prepare_images.md#发布-toolkit
+The agent install hooks read `VERSION` and check for executable `bin/node`
+and the agent entry point (`bin/pi`, `bin/claude`, or `bin/opencode`) under
+`/opt/runfield/toolkits/<agent>/`. Fleet skips per-trial agent cache uploads.
 
 Configure the shared launcher, for example:
 
@@ -59,7 +61,7 @@ TOTAL_WORKERS=1 HARBOR_N_CONCURRENT=1 \
   bash Agents/utils/common/Harbor/start.sh
 ```
 
-将示例摘要替换为发布方提供的真实引用。
+Replace the example digest with the reference from the Toolkit publisher.
 
 The endpoint must be an HTTP(S) origin without credentials, path, query or
 fragment. Plain HTTP requires explicit `RUNFIELD_CONTROLLER_ALLOW_INSECURE_HTTP=1`.
@@ -74,7 +76,7 @@ The pinned SDK uses UDS for every lifecycle operation.
 | `RUNFIELD_CONTROLLER_ALLOW_INSECURE_HTTP` | `0` | Explicitly allow plaintext HTTP |
 | `RUNFIELD_CLIENT_PROXY_SOCKET` | unset | Optional client-host `sandbox-client-proxy` UDS path |
 | `RUNFIELD_USER`, `RUNFIELD_PASSWORD` | unset | Controller Basic Auth pair |
-| `RUNFIELD_TOOLKITS` | unset | 有序 Toolkit 摘要 JSON 数组 |
+| `RUNFIELD_TOOLKITS` | unset | Ordered JSON array of Toolkit digests |
 | `RUNFIELD_SANDBOX_TTL_SECONDS` | `7200` | Sandbox lease lifetime |
 | `RUNFIELD_SANDBOX_READY_TIMEOUT_SEC` | `300` | Wait for Sandbox readiness |
 | `RUNFIELD_SANDBOX_CLOSE_TIMEOUT_SEC` | `120` | Wait for terminal close |

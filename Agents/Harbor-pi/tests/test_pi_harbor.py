@@ -1,6 +1,4 @@
-"""验证 Pi 工具层启动、缓存安装和运行参数。
-
-Tests for Pi Harbor integration and the shared Runfield runtime."""
+"""Tests for Pi Harbor integration and the shared Runfield runtime."""
 
 from __future__ import annotations
 

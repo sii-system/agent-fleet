@@ -1,4 +1,4 @@
-"""将 Harbor 生命周期映射到 Runfield 创建、就绪等待和关闭操作。"""
+"""Map Harbor lifecycle calls to Runfield create, wait_ready, and close operations."""
 
 from __future__ import annotations
 
@@ -19,7 +19,7 @@ class RunfieldLifecycleMixin:
         return "harbor-sandbox-" + hashlib.sha256(material.encode()).hexdigest()[:40]
 
     def _create_spec(self) -> dict[str, Any]:
-        """构造同一试验的创建参数，按调用方指定的顺序追加不可变 Toolkit。"""
+        """Build the create spec with Toolkit digests in the caller-provided order."""
         spec: dict[str, Any] = {
             "request_id": self._sandbox_request_id(),
             "image": self._image_ref,

@@ -1,4 +1,4 @@
-"""为 Harbor 启动固定版本的 Pi，支持 Runfield Toolkit 与现有缓存交付。"""
+"""Run the pinned Pi runtime from a Runfield Toolkit or the prepared cache."""
 
 from __future__ import annotations
 
@@ -60,7 +60,7 @@ class AgentFleetPi(Pi):
         await super().setup(environment)
 
     def _shared_runtime_bootstrap_command(self) -> str:
-        """在 Pi 首次执行时核对请求层中的运行时版本并建立用户入口。"""
+        """Verify the attached runtime and link its executables before the first Pi command."""
         version = str(self.version() or os.environ.get("PI_VERSION", "0.81.1"))
         version_q = shlex.quote(version)
         return (

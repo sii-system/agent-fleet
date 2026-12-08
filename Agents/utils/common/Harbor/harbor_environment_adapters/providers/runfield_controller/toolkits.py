@@ -1,4 +1,4 @@
-"""解析调用方选择的 Runfield Toolkit OCI 摘要，保留创建请求中的层顺序。"""
+"""Parse the ordered OCI digest references attached to a Sandbox create request."""
 
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ _DIGEST_REFERENCE = re.compile(
 
 
 def parse_toolkits(value: str | list[str]) -> tuple[str, ...]:
-    """接收配置中的 JSON 数组或试验参数中的列表，限定为至多八个规范 OCI 摘要。"""
+    """Accept a JSON array or trial list containing at most eight canonical OCI digests."""
     if isinstance(value, str):
         if not value.strip():
             return ()

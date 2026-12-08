@@ -1,6 +1,4 @@
-"""验证 Claude Code 安装钩子和命令包装行为。
-
-Regression tests for Claude Code command compatibility patches."""
+"""Regression tests for Claude Code command compatibility patches."""
 
 from __future__ import annotations
 
@@ -208,7 +206,7 @@ class ClaudeCommandPatchTest(unittest.TestCase):
             module._patch_claude_code_realtime_hooks()
             agent = FakeClaudeCode()
             agent._extra_env = {"CC_OPIK_ENABLE_HOOK": "false"}
-            instruction = "line one: ' --print -- ' $HOME $(false)\n第二行\n"
+            instruction = "line one: ' --print -- ' $HOME $(false)\n\u7b2c\u4e8c\u884c\n"
             asyncio.run(agent.run(instruction, object(), object()))
 
         stage, launch = captured

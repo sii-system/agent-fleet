@@ -1,4 +1,4 @@
-"""验证 Runfield 批前归档检查与调用方 Toolkit 参数校验。"""
+"""Test Runfield launch checks for native archive support and caller-supplied Toolkits."""
 
 from __future__ import annotations
 

@@ -1,5 +1,3 @@
-"""在 Harbor 中激活 Agent Toolkit，并接入该 Agent 的安装与运行钩子。"""
-
 # sitecustomize.py — Harbor × Opik monkey-patch module
 #
 # Python imports this file automatically before any user code runs, as long as

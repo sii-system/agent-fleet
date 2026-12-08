@@ -1,6 +1,4 @@
-"""连接 Harbor 启动脚本与后端策略，输出受控的 Shell 参数。
-
-SDK-independent handoff between Harbor shell and backend launch policy.
+"""SDK-independent handoff between Harbor shell and backend launch policy.
 
 Run with python3 -S to avoid activating runtime hooks during preflight. Stdout
 contains fixed Shell assignments/array appends with shlex-quoted values only;

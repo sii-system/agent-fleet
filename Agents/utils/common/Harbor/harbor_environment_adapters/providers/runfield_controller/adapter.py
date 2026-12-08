@@ -1,6 +1,4 @@
-"""通过 Controller 公共 API 将单个 Harbor 试验绑定到 Runfield Sandbox。
-
-Runfield implementation of Harbor's BaseEnvironment.
+"""Runfield implementation of Harbor's BaseEnvironment.
 
 The adapter consumes only the public Controller API. It supports Linux, one
 container, root identity, and immutable OCI digests without exposing Compose,

@@ -1,4 +1,4 @@
-"""验证 Runfield 生命周期、SDK 连接复用、UTF-8 分块及请求协议。"""
+"""Test Runfield lifecycle, shared SDK pooling, UTF-8 chunking, and protocol boundaries."""
 
 from __future__ import annotations
 
@@ -1143,7 +1143,7 @@ class RunfieldLifecycleTests(unittest.IsolatedAsyncioTestCase):
         )
         # Construct a ~16 KiB command where 3-byte CJK and 4-byte emoji sit
         # directly across 4096-byte UTF-8 boundaries.
-        payload_text = ("a" * 4094 + "中文🚀" + "b" * 4093 + "🧪测试") * 2
+        payload_text = ("a" * 4094 + "\u4e2d\u6587🚀" + "b" * 4093 + "🧪\u6d4b\u8bd5") * 2
         command = f"printf '%s' {json.dumps(payload_text, ensure_ascii=False)}"
         raw_bytes = command.encode("utf-8")
         self.assertGreater(len(raw_bytes), 4096)
@@ -2482,7 +2482,7 @@ class RunfieldRealSdkIntegrationTests(unittest.IsolatedAsyncioTestCase):
                     self.assertTrue(await env.is_dir("/logs/artifacts"))
                     self.assertFalse(await env.is_file("/logs/artifacts"))
 
-                    chunked_cmd = "echo " + ("中🚀" * 1200)
+                    chunked_cmd = "echo " + ("\u4e2d🚀" * 1200)
                     res = await env.exec(chunked_cmd)
                     self.assertEqual(res.return_code, 0)
                     self.assertTrue(res.stdout.startswith("ran:"))

@@ -1,4 +1,4 @@
-"""校验批次的 Toolkit 输入和 Runfield 原生归档能力。"""
+"""Validate Toolkit inputs and Runfield native archive support before launch."""
 
 from __future__ import annotations
 
@@ -24,7 +24,7 @@ _AGENT_VERSION_ENV = {
 def validate_runfield_launch(
     config: Mapping[str, str], *, opener: Any | None = None
 ) -> str:
-    """校验摘要和版本配置，交由 create 根据实际 Toolkit 选择节点。"""
+    """Check Toolkit configuration and leave Toolkit placement to Sandbox creation."""
     toolkits = parse_toolkits(config.get("RUNFIELD_TOOLKITS", ""))
     agent = config.get("AGENT", "").strip()
     version_env = _AGENT_VERSION_ENV.get(agent)
