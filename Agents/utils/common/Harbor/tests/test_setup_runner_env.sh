@@ -30,7 +30,7 @@ elif [[ "\${3:-}" == "PyYAML" ]]; then
 elif [[ "\${3:-}" == "s3cmd" ]]; then
   printf '%s\n' '2.4.0'
 elif [[ "\${3:-}" == "sii-runfield" ]]; then
-  printf '%s\n' '0.1.0'
+  printf '%s\n' '0.4.0'
 elif [[ "\${3:-}" == "toml" ]]; then
   printf '%s\n' '0.10.2'
 elif [[ "\${3:-}" == "e2b" ]]; then
@@ -89,6 +89,11 @@ if [[ "${1:-}" == "venv" ]]; then
   runner_dir="${@: -1}"
   rm -rf "$runner_dir"
   cp -a "$FAKE_RUNNER" "$runner_dir"
+elif [[ "${1:-}" == "pip" && "${2:-}" == "install" ]]; then
+  printf 'UV_DEFAULT_INDEX=%s UV_INDEX_URL=%s\n' "${UV_DEFAULT_INDEX:-}" "${UV_INDEX_URL:-}" >> "$UV_LOG"
+  if [[ "${FAIL_PYPI_MIRROR:-0}" == "1" && -n "${UV_DEFAULT_INDEX:-}" ]]; then
+    exit 43
+  fi
 fi
 SH
 chmod +x "$FAKE_UV"
@@ -110,6 +115,7 @@ MIRROR_FALLBACK_LOG="$TMP_DIR/mirror-fallback.log"
 UV_LOG="$UV_LOG" \
 FAKE_RUNNER="$FAKE_RUNNER" \
 FAIL_PYTHON_MIRROR=1 \
+FAIL_PYPI_MIRROR=1 \
 HARBOR_RUNNER_IMAGE_DIR="$IMAGE_RUNNER" \
 HARBOR_RUNNER_HOST_DIR="$HOST_RUNNER" \
 HARBOR_RUNNER_UV_BIN="$FAKE_UV" \
@@ -117,7 +123,20 @@ HARBOR_RUNNER_UV_BIN="$FAKE_UV" \
 
 [[ "$(grep -c "venv --clear --python 3.12.13 $HOST_RUNNER" "$UV_LOG")" -eq 2 ]]
 grep -q 'Python mirror failed; falling back to the upstream release' "$MIRROR_FALLBACK_LOG"
-grep -q "pip install --only-binary :all: --python $HOST_RUNNER/bin/python --requirement $HARBOR_DIR/runner-requirements.txt" "$UV_LOG"
+[[ "$(grep -c "pip install --only-binary :all: --python $HOST_RUNNER/bin/python --requirement $HARBOR_DIR/runner-requirements.txt" "$UV_LOG")" -eq 2 ]]
+grep -q 'PyPI mirror failed; falling back to the upstream index' "$MIRROR_FALLBACK_LOG"
+
+rm -rf "$HOST_RUNNER"
+: > "$UV_LOG"
+UV_LOG="$UV_LOG" \
+FAKE_RUNNER="$FAKE_RUNNER" \
+UV_INDEX_URL="https://internal-pypi.example/simple" \
+HARBOR_RUNNER_IMAGE_DIR="$IMAGE_RUNNER" \
+HARBOR_RUNNER_HOST_DIR="$HOST_RUNNER" \
+HARBOR_RUNNER_UV_BIN="$FAKE_UV" \
+  "$HARBOR_DIR/setup_runner_env.sh"
+
+grep -qx 'UV_DEFAULT_INDEX= UV_INDEX_URL=https://internal-pypi.example/simple' "$UV_LOG"
 
 CUSTOM_RUNNER="$TMP_DIR/custom-runner"
 CUSTOM_HOST_RUNNER="$TMP_DIR/custom-host-runner"

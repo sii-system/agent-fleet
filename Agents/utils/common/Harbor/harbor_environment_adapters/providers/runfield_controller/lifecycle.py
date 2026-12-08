@@ -32,9 +32,7 @@ class RunfieldLifecycleMixin:
                 # per-exec overlays are intentionally not active at creation.
                 "env": dict(self._persistent_env),
                 "user": "root",
-                "working_directory": "/",
             },
-            "resources": self._resource_request(),
             "lifecycle": {"ttl_seconds": self._ttl_seconds},
             "image_delivery": {
                 "mode": "lazy-required",

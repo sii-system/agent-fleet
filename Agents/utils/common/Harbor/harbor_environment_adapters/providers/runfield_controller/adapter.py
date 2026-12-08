@@ -81,7 +81,6 @@ class RunfieldSandboxEnvironment(
         poll_interval_sec: float = 0.2,
         request_attempts: int | str = 3,
         proxy_socket: str | None = None,
-        proxy_mode: str | None = None,
         **kwargs: Any,
     ) -> None:
         self._image_ref_override = (image_ref or "").strip()
@@ -121,7 +120,7 @@ class RunfieldSandboxEnvironment(
         )
         self._exec_output_limit_bytes = _positive_int(
             exec_output_limit_bytes
-            or os.environ.get("RUNFIELD_SANDBOX_EXEC_OUTPUT_LIMIT_BYTES", str(16 << 20)),
+            or os.environ.get("RUNFIELD_SANDBOX_EXEC_OUTPUT_LIMIT_BYTES", str(2 << 20)),
             "exec_output_limit_bytes",
         )
         self._default_exec_timeout_sec = _positive_int(
@@ -153,7 +152,6 @@ class RunfieldSandboxEnvironment(
             request_timeout_sec=request_timeout,
             transfer_timeout_sec=self._transfer_timeout_sec,
             proxy_socket=proxy_socket,
-            proxy_mode=proxy_mode,
         )
         self._sandbox_id = ""
         self._execution_sequence = 0
@@ -255,8 +253,7 @@ class RunfieldSandboxEnvironment(
             )
         ):
             self.logger.warning(
-                "Runfield does not enforce per-Sandbox resource limits yet; "
-                "continuing with shared host scheduling"
+                "Runfield uses the SDK default CPU and memory allocation for this Sandbox"
             )
         # TODO: advertise and enforce task quotas only after Runfield provides
         # per-Sandbox CPU, memory, PID, and storage accounting.
@@ -269,15 +266,6 @@ class RunfieldSandboxEnvironment(
                 raise ValueError(
                     "Runfield only accepts Harbor-managed writable output mounts"
                 )
-
-    def _resource_request(self) -> dict[str, int | str]:
-        """Select deployment-owned shared scheduling without task quotas."""
-        return {
-            "policy": "shared/v1",
-            "cpu_millicores": 0,
-            "memory_bytes": 0,
-            "pids_limit": 0,
-        }
 
     async def _apply_network_policy(self, network_policy: Any) -> None:
         """Warn when Harbor requests an allowlist that Runfield cannot enforce."""

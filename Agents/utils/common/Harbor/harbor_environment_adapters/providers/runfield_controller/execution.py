@@ -22,6 +22,7 @@ _EXECUTION_TERMINAL_STATES = {
     "canceled",
     "recovery_required",
 }
+VERIFIER_PATH_PREPEND_ENV = "HARBOR_VERIFIER_PATH_PREPEND"
 _MAX_DIRECT_COMMAND_BYTES = 4096
 _MAX_INLINE_CHUNKED_COMMAND_BYTES = 98304
 _MAX_EXECUTION_ARGV_ITEMS = 256
@@ -84,8 +85,10 @@ def _is_deferred_harbor_tree(path: str) -> bool:
     )
 
 
-def _cwd_targets_deferred_harbor_dir(cwd: str, workdir: str | None) -> bool:
+def _cwd_targets_deferred_harbor_dir(cwd: str | None, workdir: str | None) -> bool:
     """Return True when exec cwd resolves within deferred /logs or /artifacts."""
+    if not cwd:
+        return False
     if cwd.startswith("/"):
         return _is_deferred_harbor_tree(cwd)
     base = workdir or "/"
@@ -265,8 +268,8 @@ class RunfieldExecutionMixin:
         if path.startswith("/"):
             candidate = path
         else:
-            workdir = getattr(getattr(self, "task_env_config", None), "workdir", None) or "/"
-            if not workdir.startswith("/"):
+            workdir = getattr(getattr(self, "task_env_config", None), "workdir", None)
+            if not workdir or not workdir.startswith("/"):
                 return None
             candidate = workdir if path == "." else f"{workdir.rstrip('/')}/{path}"
         segments = [segment for segment in candidate.split("/") if segment]
@@ -475,8 +478,15 @@ class RunfieldExecutionMixin:
                 "Runfield backend only supports the root execution identity"
             )
         workdir = getattr(getattr(self, "task_env_config", None), "workdir", None)
-        effective_cwd = cwd or workdir or "/"
+        effective_cwd = cwd or workdir or None
         effective_env = self._merge_env(env)
+        if effective_env and VERIFIER_PATH_PREPEND_ENV in effective_env:
+            effective_env = dict(effective_env)
+            prefix = effective_env.pop(VERIFIER_PATH_PREPEND_ENV, "").strip()
+            if prefix:
+                # Expand inside the Sandbox, where PATH belongs to the image
+                # or an explicit task override. Environment values are literal.
+                command = f'export PATH={shlex.quote(prefix)}:"$PATH";\n{command}'
         needs_dir_bootstrap = (
             getattr(self, "_harbor_dirs_prepared", True) is False
         )
@@ -578,7 +588,7 @@ class RunfieldExecutionMixin:
         self,
         command: bytes,
         *,
-        cwd: str,
+        cwd: str | None,
         env: dict[str, str] | None,
         timeout_sec: float | None,
         close_on_timeout: bool = True,
