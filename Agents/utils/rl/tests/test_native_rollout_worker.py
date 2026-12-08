@@ -217,6 +217,14 @@ class NativeRolloutTest(unittest.TestCase):
         async def exercise(root):
             from types import SimpleNamespace
             running = peak = completed = 0
+            admitted = []
+            original_glob = Path.glob
+
+            def newest_first(path, pattern):
+                matches = original_glob(path, pattern)
+                if path == root / "pending" and pattern == "*.json":
+                    return iter(sorted(matches, reverse=True))
+                return matches
 
             class Queue:
                 def __init__(self, **kwargs):
@@ -225,6 +233,7 @@ class NativeRolloutTest(unittest.TestCase):
 
                 async def submit(self, config):
                     nonlocal running, peak, completed
+                    admitted.append(config.trial_name)
                     running += 1
                     peak = max(peak, running)
                     await asyncio.sleep(0.02)
@@ -237,8 +246,11 @@ class NativeRolloutTest(unittest.TestCase):
 
             (root / "pending").mkdir()
             for index in range(5):
-                (root / "pending" / f"{index}.json").write_text(json.dumps(self.request(str(index))))
-            with patch("native_rollout_worker.RolloutTrialQueue", Queue):
+                path = root / "pending" / f"{index}.json"
+                path.write_text(json.dumps(self.request(str(index))))
+                timestamp = (index + 1) * 1_000_000_000
+                os.utime(path, ns=(timestamp, timestamp))
+            with patch("native_rollout_worker.RolloutTrialQueue", Queue), patch.object(Path, "glob", newest_first):
                 worker = asyncio.create_task(serve(self.template, root, root / "trials", 2))
                 try:
                     for _ in range(100):
@@ -246,6 +258,7 @@ class NativeRolloutTest(unittest.TestCase):
                             break
                         await asyncio.sleep(0.05)
                     self.assertEqual(completed, 5)
+                    self.assertEqual(admitted, [str(index) for index in range(5)])
                     self.assertEqual(peak, 2)
                     for path in (root / "results").glob("*.json"):
                         result = json.loads(path.read_text())

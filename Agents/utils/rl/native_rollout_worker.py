@@ -136,12 +136,14 @@ async def serve(template: TrialConfig, root: Path, trials: Path, limit: int) -> 
                 if task.done():
                     tasks.remove(task)
                     task.result()
-            for path in pending.glob("*.json"):
-                if len(tasks) >= limit:
-                    break
-                target = active / path.name
-                path.rename(target)
-                tasks.add(asyncio.create_task(run(target)))
+            available = limit - len(tasks)
+            if available:
+                # Request files retain their write time when published by atomic rename.
+                queued = sorted(pending.glob("*.json"), key=lambda path: (path.stat().st_mtime_ns, path.name))
+                for path in queued[:available]:
+                    target = active / path.name
+                    path.rename(target)
+                    tasks.add(asyncio.create_task(run(target)))
             try:
                 await asyncio.wait_for(stopping.wait(), timeout=0.5)
             except asyncio.TimeoutError:
