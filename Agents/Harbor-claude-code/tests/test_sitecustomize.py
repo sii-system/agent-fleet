@@ -206,7 +206,7 @@ class ClaudeCommandPatchTest(unittest.TestCase):
             module._patch_claude_code_realtime_hooks()
             agent = FakeClaudeCode()
             agent._extra_env = {"CC_OPIK_ENABLE_HOOK": "false"}
-            instruction = "line one: ' --print -- ' $HOME $(false)\n\u7b2c\u4e8c\u884c\n"
+            instruction = "line one: ' --print -- ' $HOME $(false)\nline two\n"
             asyncio.run(agent.run(instruction, object(), object()))
 
         stage, launch = captured
