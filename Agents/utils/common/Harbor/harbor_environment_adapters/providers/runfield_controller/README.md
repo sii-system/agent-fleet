@@ -52,8 +52,7 @@ fragment. Plain HTTP requires explicit `RUNFIELD_CONTROLLER_ALLOW_INSECURE_HTTP=
 Set `RUNFIELD_USER` and `RUNFIELD_PASSWORD` together for HTTP Basic authentication
 on both runtime preflight and the SDK proxy's Controller connection. On runners
 with an HTTP proxy, include the Controller host in `NO_PROXY` and `no_proxy`.
-The pinned SDK uses UDS for every lifecycle operation. Runners previously
-configured with `RUNFIELD_CLIENT_PROXY_MODE=direct` should unset it.
+The pinned SDK uses UDS for every lifecycle operation.
 
 | Environment variable | Default | Meaning |
 | --- | --- | --- |

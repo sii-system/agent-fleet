@@ -73,7 +73,6 @@ class RunfieldControllerClient(RunfieldArchiveClientMixin):
         request_timeout_sec: int = 15,
         transfer_timeout_sec: int = 1800,
         proxy_socket: str | None = None,
-        proxy_mode: str | None = None,
     ) -> None:
         if (
             not isinstance(endpoint, str)
@@ -116,11 +115,7 @@ class RunfieldControllerClient(RunfieldArchiveClientMixin):
         self.allow_insecure_http = bool(allow_insecure_http)
         self.request_timeout_sec = request_timeout_sec
         self.transfer_timeout_sec = transfer_timeout_sec
-        mode = proxy_mode or os.environ.get("RUNFIELD_CLIENT_PROXY_MODE", "auto")
-        if mode not in {"", "auto", "uds"}:
-            raise ValueError("sii-runfield uses a UDS proxy; select auto or uds")
         self._proxy_socket = proxy_socket or os.environ.get("RUNFIELD_CLIENT_PROXY_SOCKET") or None
-        self._proxy_binary = os.environ.get("RUNFIELD_CLIENT_PROXY_BIN") or None
         self._username = os.environ.get("RUNFIELD_USER", "")
         self._password = os.environ.get("RUNFIELD_PASSWORD", "")
         if bool(self._username) != bool(self._password):
@@ -166,7 +161,6 @@ class RunfieldControllerClient(RunfieldArchiveClientMixin):
             self.endpoint,
             self.allow_insecure_http,
             self._proxy_socket,
-            self._proxy_binary,
             self._username,
             self._password,
             self.request_timeout_sec,
@@ -188,7 +182,6 @@ class RunfieldControllerClient(RunfieldArchiveClientMixin):
                 allow_insecure_http=self.allow_insecure_http,
                 timeout_seconds=self.request_timeout_sec,
                 proxy_socket=self._proxy_socket,
-                proxy_binary=self._proxy_binary,
                 username=self._username,
                 password=self._password,
             )

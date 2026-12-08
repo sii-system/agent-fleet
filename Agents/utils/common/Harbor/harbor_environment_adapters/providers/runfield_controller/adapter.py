@@ -81,7 +81,6 @@ class RunfieldSandboxEnvironment(
         poll_interval_sec: float = 0.2,
         request_attempts: int | str = 3,
         proxy_socket: str | None = None,
-        proxy_mode: str | None = None,
         **kwargs: Any,
     ) -> None:
         self._image_ref_override = (image_ref or "").strip()
@@ -153,7 +152,6 @@ class RunfieldSandboxEnvironment(
             request_timeout_sec=request_timeout,
             transfer_timeout_sec=self._transfer_timeout_sec,
             proxy_socket=proxy_socket,
-            proxy_mode=proxy_mode,
         )
         self._sandbox_id = ""
         self._execution_sequence = 0

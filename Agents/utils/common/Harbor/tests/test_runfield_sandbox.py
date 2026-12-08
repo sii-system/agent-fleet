@@ -230,7 +230,6 @@ def make_stub_runfield_sdk():
             proxy_socket: str | None = None,
             username: str = "",
             password: str = "",
-            proxy_binary: str | None = None,
             proxy_idle_timeout: str = "5m",
         ) -> None:
             self.endpoint = endpoint
@@ -238,7 +237,6 @@ def make_stub_runfield_sdk():
             self.timeout_seconds = timeout_seconds
             self.proxy_socket = proxy_socket
             self.auth = (username, password)
-            self.proxy_binary = proxy_binary
             self.proxy_idle_timeout = proxy_idle_timeout
             self.closed = False
             created_clients.append(self)
@@ -354,14 +352,13 @@ class RunfieldClientPoolingAndSdkTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(created[-1].auth, ("example", "test-only"))
                 self.assertIsNot(c1._sandboxes, authenticated._sandboxes)
 
-            with patch.dict(
-                os.environ,
-                {"RUNFIELD_CLIENT_PROXY_BIN": "/opt/custom/sandbox-client-proxy"},
-                clear=False,
-            ):
-                c_bin = client_mod.RunfieldControllerClient("https://controller.example")
-                await c_bin.sandbox_status("sbx-bin")
-                self.assertEqual(len(created), 4)
+            other_socket = "/tmp/runfield-test/other.sock"
+            other_proxy = client_mod.RunfieldControllerClient(
+                "https://controller.example", proxy_socket=other_socket
+            )
+            await other_proxy.sandbox_status("sbx-other-proxy")
+            self.assertEqual(created[-1].proxy_socket, other_socket)
+            self.assertIsNot(c1._sandboxes, other_proxy._sandboxes)
 
     async def test_client_error_mappings_for_wait_ready_close_and_wait_execution(self) -> None:
         stub, _ = make_stub_runfield_sdk()
