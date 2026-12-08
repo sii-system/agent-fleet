@@ -33,8 +33,9 @@ mutable tags and local Docker builds are rejected. Image precedence is the
 Obtain a published OCI digest for Pi, Claude Code, or OpenCode from the
 Toolkit publisher. The Runfield account needs permission to pull it. Set
 `RUNFIELD_TOOLKITS` to an ordered JSON array of up to eight
-`registry/repository@sha256:…` references. A Harbor trial can override the
-default list with `environment.kwargs.toolkits` (CLI: `--ek 'toolkits=[...]'`).
+`registry/repository@sha256:<64-hex-digest>` references. A Harbor trial can
+override the default list with `environment.kwargs.toolkits`
+(CLI: `--ek 'toolkits=[...]'`).
 When changing versions, set the corresponding agent version variable or
 `agent.kwargs.version` for that trial. Custom agents without Toolkit
 dependencies can omit the setting.

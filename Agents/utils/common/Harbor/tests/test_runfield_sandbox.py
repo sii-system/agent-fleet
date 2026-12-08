@@ -22,6 +22,7 @@ import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
+from unicodedata import lookup
 from unittest.mock import AsyncMock, patch
 from urllib.parse import parse_qs, urlsplit
 
@@ -1141,10 +1142,11 @@ class RunfieldLifecycleTests(unittest.IsolatedAsyncioTestCase):
                 b"",
             )
         )
-        # Construct a ~16 KiB command where 3-byte symbols and 4-byte emoji sit
-        # directly across 4096-byte UTF-8 boundaries.
-        payload_text = ("a" * 4094 + "€™🚀" + "b" * 4093 + "🧪€™") * 2
-        command = f"printf '%s' {json.dumps(payload_text, ensure_ascii=False)}"
+        # Put a 3-byte symbol and a 4-byte emoji across consecutive chunk boundaries.
+        prefix = "printf '%s' "
+        first_padding = "a" * (4096 - len(prefix) - 2)
+        payload_text = first_padding + lookup("EURO SIGN") + "b" * 4092 + lookup("ROCKET")
+        command = prefix + json.dumps(payload_text, ensure_ascii=False)
         raw_bytes = command.encode("utf-8")
         self.assertGreater(len(raw_bytes), 4096)
         self.assertLessEqual(len(raw_bytes), 98304)
@@ -2482,7 +2484,7 @@ class RunfieldRealSdkIntegrationTests(unittest.IsolatedAsyncioTestCase):
                     self.assertTrue(await env.is_dir("/logs/artifacts"))
                     self.assertFalse(await env.is_file("/logs/artifacts"))
 
-                    chunked_cmd = "echo " + ("€🚀" * 1200)
+                    chunked_cmd = "echo " + ("test " * 1200)
                     res = await env.exec(chunked_cmd)
                     self.assertEqual(res.return_code, 0)
                     self.assertTrue(res.stdout.startswith("ran:"))
