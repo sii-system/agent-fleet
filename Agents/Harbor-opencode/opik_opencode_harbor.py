@@ -1,4 +1,6 @@
-"""OpenCode agent wrapper for Harbor with real-time Opik tracing.
+"""在 Harbor 中激活 Agent Toolkit，并接入该 Agent 的安装与运行钩子。
+
+OpenCode agent wrapper for Harbor with real-time Opik tracing.
 
 `OpikOpenCodeHarbor` subclasses `harbor.agents.installed.opencode.OpenCode`.
 It wraps install with retry handling, installs the realtime plugin files, and
@@ -263,7 +265,7 @@ class OpikOpenCodeHarbor(OpenCode):
                 environment,
                 command=(
                     "set -euo pipefail; "
-                    "runtime=/opt/agent-fleet/runtime/opencode; "
+                    "runtime=/opt/runfield/toolkits/opencode; "
                     f"expected={shlex.quote(version)}; "
                     "[ -f \"$runtime/VERSION\" ] "
                     "&& [ \"$(cat \"$runtime/VERSION\")\" = \"$expected\" ] "

@@ -1,4 +1,6 @@
-"""Regression tests for Claude Code command compatibility patches."""
+"""验证 Claude Code 安装钩子和命令包装行为。
+
+Regression tests for Claude Code command compatibility patches."""
 
 from __future__ import annotations
 
@@ -331,7 +333,7 @@ class ClaudeInstallCommandTest(unittest.TestCase):
             asyncio.run(agent.install(object()))
 
         self.assertEqual(len(captured), 1)
-        self.assertIn("/opt/agent-fleet/runtime/claude-code", captured[0])
+        self.assertIn("/opt/runfield/toolkits/claude-code", captured[0])
         self.assertIn("expected=2.1.90", captured[0])
         self.assertNotIn("npm install", captured[0])
 

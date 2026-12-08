@@ -1,15 +1,19 @@
-"""Validate Runfield Agent Toolkit capabilities before Harbor batch startup."""
+"""校验批次的 Toolkit 输入和 Runfield 原生归档能力。"""
 
 from __future__ import annotations
 
 import base64
 import json
+import re
 from collections.abc import Mapping
 from typing import Any
 from urllib.request import ProxyHandler, Request, build_opener
 
+from .toolkits import parse_toolkits
+
 _API_VERSION = "sandbox-lifecycle/v1alpha1"
 _MAX_STATUS_BYTES = 1 << 20
+_AGENT_VERSION = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.-]+)?")
 _AGENT_VERSION_ENV = {
     "pi": "PI_VERSION",
     "claude-code": "CLAUDE_CODE_VERSION",
@@ -17,27 +21,19 @@ _AGENT_VERSION_ENV = {
 }
 
 
-def required_agent_runtime(config: Mapping[str, str]) -> tuple[str, str] | None:
-    """Return the exact runtime required by this Harbor invocation."""
-
+def validate_runfield_launch(
+    config: Mapping[str, str], *, opener: Any | None = None
+) -> str:
+    """校验摘要和版本配置，交由 create 根据实际 Toolkit 选择节点。"""
+    toolkits = parse_toolkits(config.get("RUNFIELD_TOOLKITS", ""))
     agent = config.get("AGENT", "").strip()
     version_env = _AGENT_VERSION_ENV.get(agent)
-    if version_env is None:
-        return None
-    version = config.get(version_env, "").strip()
-    if not version or version == "latest":
-        raise ValueError(
-            f"Runfield Agent Toolkit requires an exact {version_env} version"
-        )
-    return agent, version
-
-
-def validate_runfield_agent_runtime(
-    config: Mapping[str, str], *, opener: Any | None = None
-) -> str | None:
-    """Require every schedulable Runfield Node to expose one exact runtime."""
-
-    required = required_agent_runtime(config)
+    if version_env:
+        version = config.get(version_env, "").strip()
+        if not _AGENT_VERSION.fullmatch(version):
+            raise ValueError(f"Runfield Agent Toolkit requires an exact {version_env} version")
+        if not toolkits:
+            raise ValueError(f"RUNFIELD_TOOLKITS must include the published {agent}@{version} Toolkit digest")
     endpoint = config.get("RUNFIELD_CONTROLLER_ENDPOINT", "").rstrip("/")
     request = Request(endpoint + "/v1alpha1/status", method="GET")
     username = config.get("RUNFIELD_USER", "")
@@ -68,9 +64,10 @@ def validate_runfield_agent_runtime(
         if node.get("reachable") is True
         and isinstance(node.get("status"), dict)
         and node["status"].get("ready") is True
+        and (node["status"].get("capabilities") or {}).get("backend") != "fullvm"
     ]
     if not ready_nodes:
-        raise ValueError("Runfield Controller has no schedulable ready Nodes")
+        raise ValueError("Runfield Controller has no schedulable ready container Nodes")
     missing_archive = [
         str(node.get("node_id") or "<unknown>") for node in ready_nodes
         if (node["status"].get("capabilities") or {}).get("archive_transfer") is not True
@@ -80,20 +77,7 @@ def validate_runfield_agent_runtime(
             "Runfield native archive transfer is unavailable on ready Nodes: "
             + ", ".join(missing_archive)
         )
-    if required is None:
-        return f"Runfield native archive transfer on {len(ready_nodes)} ready Nodes"
-    agent, version = required
-    missing = [
-        str(node.get("node_id") or "<unknown>")
-        for node in ready_nodes
-        if not _node_has_runtime(node["status"], agent, version)
-    ]
-    if missing:
-        raise ValueError(
-            f"Runfield Agent Toolkit is missing {agent}@{version} on ready Nodes: "
-            + ", ".join(missing)
-        )
-    return f"Runfield Agent Toolkit: {agent}@{version} on {len(ready_nodes)} ready Nodes"
+    return f"Runfield native archive transfer on {len(ready_nodes)} ready Nodes"
 
 
 def _validated_status_result(envelope: Any) -> dict[str, Any]:
@@ -107,18 +91,3 @@ def _validated_status_result(envelope: Any) -> dict[str, Any]:
     if not all(isinstance(node, dict) for node in result["nodes"]):
         raise ValueError("Runfield Controller status response contains an invalid Node")
     return result
-
-
-def _node_has_runtime(status: Mapping[str, Any], agent: str, version: str) -> bool:
-    capabilities = status.get("capabilities")
-    if not isinstance(capabilities, dict):
-        return False
-    runtimes = capabilities.get("agent_runtimes")
-    if not isinstance(runtimes, list):
-        return False
-    return any(
-        isinstance(runtime, dict)
-        and runtime.get("agent") == agent
-        and runtime.get("version") == version
-        for runtime in runtimes
-    )

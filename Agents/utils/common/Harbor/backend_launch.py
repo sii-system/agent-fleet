@@ -1,4 +1,6 @@
-"""SDK-independent handoff between Harbor shell and backend launch policy.
+"""连接 Harbor 启动脚本与后端策略，输出受控的 Shell 参数。
+
+SDK-independent handoff between Harbor shell and backend launch policy.
 
 Run with python3 -S to avoid activating runtime hooks during preflight. Stdout
 contains fixed Shell assignments/array appends with shlex-quoted values only;
@@ -56,12 +58,10 @@ def main() -> int:
             messages = validate_backend(plan, config, ready=args.ready)
             if args.ready and caps.preinstalled_agents:
                 from harbor_environment_adapters.providers.runfield_controller.runtime_preflight import (
-                    validate_runfield_agent_runtime,
+                    validate_runfield_launch,
                 )
 
-                runtime_message = validate_runfield_agent_runtime(config)
-                if runtime_message:
-                    messages.append(runtime_message)
+                messages.append(validate_runfield_launch(config))
             if caps.task_images:
                 from task_image_manager.launch import (
                     configured_images,

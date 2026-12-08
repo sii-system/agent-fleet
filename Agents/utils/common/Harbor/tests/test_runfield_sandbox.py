@@ -1,4 +1,4 @@
-"""Test Runfield lifecycle, shared SDK pooling, UTF-8 chunking, and protocol boundaries."""
+"""验证 Runfield 生命周期、SDK 连接复用、UTF-8 分块及请求协议。"""
 
 from __future__ import annotations
 
@@ -579,6 +579,7 @@ class RunfieldLifecycleTests(unittest.IsolatedAsyncioTestCase):
             "registry.example/tasks/sample@sha256:" + "a" * 64
         )
         instance._bundle_manifest_path = ""
+        instance._toolkits = ()
         instance._sandbox_id = ""
         instance._execution_sequence = 0
         instance._harbor_dirs_prepared = True
@@ -643,6 +644,7 @@ class RunfieldLifecycleTests(unittest.IsolatedAsyncioTestCase):
         spec = environment._client.create_sandbox.await_args.args[0]
         self.assertNotIn("working_directory", spec["process"])
         self.assertNotIn("resources", spec)
+        self.assertNotIn("toolkits", spec)
         self.assertEqual(spec["process"]["user"], "root")
         self.assertEqual(spec["process"]["env"], {"A": "1"})
         self.assertEqual(
@@ -2547,6 +2549,11 @@ class RunfieldRealSdkIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self,
     ) -> None:
         runfield_mod = importlib.import_module("runfield")
+        toolkit_refs = [
+            "registry.example/tools/claude-code@sha256:" + "b" * 64,
+            "registry.example/tools/shared@sha256:" + "a" * 64,
+        ]
+        submitted_toolkits: list[list[str]] = []
         sandboxes: dict[str, dict] = {}
         closed_ids: list[str] = []
         next_create_spec: list[tuple[str, str, str, int | None]] = []
@@ -2573,6 +2580,7 @@ class RunfieldRealSdkIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 raw = self.rfile.read(length) if length else b""
                 payload = json.loads(raw) if raw else {}
                 if parsed.path == "/v1alpha1/sandboxes":
+                    submitted_toolkits.append(payload.get("toolkits", []))
                     sid, initial_state, _, _ = next_create_spec[0]
                     rec = {
                         "sandbox_id": sid,
@@ -2642,11 +2650,13 @@ class RunfieldRealSdkIntegrationTests(unittest.IsolatedAsyncioTestCase):
                     "RUNFIELD_CONTROLLER_ENDPOINT": endpoint,
                     "RUNFIELD_CONTROLLER_ALLOW_INSECURE_HTTP": "1",
                     "RUNFIELD_CLIENT_PROXY_SOCKET": "",
+                    "RUNFIELD_TOOLKITS": json.dumps(list(reversed(toolkit_refs))),
                 },
                 clear=False,
             ):
                 env = adapter.RunfieldSandboxEnvironment(
                     image_ref="registry.example/tasks/demo@sha256:" + "c" * 64,
+                    toolkits=toolkit_refs,
                 )
                 try:
                     shared_state = env._client._shared_state()
@@ -2684,6 +2694,7 @@ class RunfieldRealSdkIntegrationTests(unittest.IsolatedAsyncioTestCase):
                         creating_ctx.exception.sandbox_id,
                         "sbx-real-partial-creating",
                     )
+                    self.assertEqual(submitted_toolkits, [toolkit_refs])
                     self.assertEqual(closed_ids, ["sbx-real-partial-creating"])
                     self.assertEqual(
                         sandboxes["sbx-real-partial-creating"]["state"], "closed"

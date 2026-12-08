@@ -1,3 +1,5 @@
+"""在 Harbor 中激活 Agent Toolkit，并接入该 Agent 的安装与运行钩子。"""
+
 # sitecustomize.py — Harbor × Opik monkey-patch module
 #
 # Python imports this file automatically before any user code runs, as long as
@@ -313,7 +315,7 @@ def _patch_claude_code_realtime_hooks() -> None:
                 environment,
                 command=(
                     "set -euo pipefail; "
-                    "runtime=/opt/agent-fleet/runtime/claude-code; "
+                    "runtime=/opt/runfield/toolkits/claude-code; "
                     f"expected={shlex.quote(version)}; "
                     "[ -f \"$runtime/VERSION\" ] "
                     "&& [ \"$(cat \"$runtime/VERSION\")\" = \"$expected\" ] "

@@ -1,4 +1,6 @@
-"""Tests for OpenCode behavior when tracing is disabled."""
+"""验证 OpenCode 的工具层激活及无追踪运行行为。
+
+Tests for OpenCode behavior when tracing is disabled."""
 
 from __future__ import annotations
 
@@ -168,7 +170,7 @@ class OpenCodeTraceDisabledTests(unittest.TestCase):
 
         self.assertEqual(len(agent.agent_commands), 1)
         command = str(agent.agent_commands[0]["command"])
-        self.assertIn("/opt/agent-fleet/runtime/opencode", command)
+        self.assertIn("/opt/runfield/toolkits/opencode", command)
         self.assertIn("expected=1.19.5", command)
         self.assertNotIn("npm install", command)
         self.assertEqual(agent.root_commands, [])
