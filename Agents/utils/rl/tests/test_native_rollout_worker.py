@@ -11,6 +11,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "common" / "Harbor"))
 from native_rollout_worker import TrialConfig, configure_trial, serve
 
 
@@ -168,9 +169,23 @@ class NativeRolloutTest(unittest.TestCase):
         self.assertFalse(config.environment.force_build)
 
     def test_reject_incompatible_worker_identity(self):
-        for change in ({"environment_type": "docker"}, {"dataset_name": "other"}, {"opik_project_name": "other"}):
+        for change in ({"environment_type": "docker"}, {"environment_type": "runfield"},
+                       {"dataset_name": "other"}, {"opik_project_name": "other"}):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 configure_trial(self.template, self.request() | change, Path("/trials"))
+
+    def test_runfield_preserves_prepared_toolkits_and_uses_request_task(self):
+        template = self.template.model_copy(deep=True)
+        template.environment.import_path = "runfield_sandbox:RunfieldSandboxEnvironment"
+        template.environment.kwargs = {"toolkits": ["registry.example/claude@" + "sha256:" + "a" * 64]}
+        template.verifier.env = {"PYTEST_XDIST_AUTO_NUM_WORKERS": "2"}
+        request = self.request() | {"environment_type": "runfield"}
+        config = configure_trial(template, request, Path("/trials"))
+        self.assertEqual(config.task.path, Path("/tasks/one"))
+        self.assertEqual(config.environment.kwargs, template.environment.kwargs)
+        self.assertEqual(config.verifier.env, template.verifier.env)
+        with self.assertRaisesRegex(ValueError, "matching the request backend"):
+            configure_trial(template, self.request(), Path("/trials"))
 
     def test_refuses_unreconciled_active_requests(self):
         with tempfile.TemporaryDirectory() as directory:

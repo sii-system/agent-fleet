@@ -17,6 +17,7 @@ from uuid import NAMESPACE_URL, uuid5
 from harbor.models.job.config import RetryConfig
 from harbor.models.trial.config import TrialConfig
 from harbor.trial.queue import TrialQueue
+from harbor_environment_adapters.core.config import resolve_backend_plan
 from rollout_worker_utils import (
     build_llm_kwargs,
     build_request_headers,
@@ -25,6 +26,10 @@ from rollout_worker_utils import (
 )
 
 LOG = logging.getLogger(__name__)
+NATIVE_BACKEND_IMPORTS = {
+    backend: resolve_backend_plan({"HARBOR_ENVIRONMENT_TYPE": backend}).environment_spec
+    for backend in ("opensandbox", "runfield")
+}
 
 
 class RolloutTrialConfig(TrialConfig):
@@ -41,8 +46,13 @@ class RolloutTrialQueue(TrialQueue):
 
 def configure_trial(template: TrialConfig, request: dict, trials_dir: Path) -> TrialConfig:
     """Keep the prepared runtime/verifier; isolate task and model settings."""
-    if template.agent.name != "claude-code" or request["environment_type"] != "opensandbox":
-        raise ValueError("Native rollout currently supports Claude Code with OpenSandbox")
+    expected_import = NATIVE_BACKEND_IMPORTS.get(request["environment_type"])
+    if (
+        template.agent.name != "claude-code"
+        or not expected_import
+        or template.environment.import_path != expected_import
+    ):
+        raise ValueError("Native rollout requires Claude Code and a prepared environment matching the request backend")
     if request["dataset_name"] != os.environ["RL_DATASET_NAME"]:
         raise ValueError("Native rollout requires the prepared dataset/verifier runtime")
     if request["opik_project_name"] != os.environ.get("OPIK_PROJECT_NAME", ""):
@@ -159,8 +169,8 @@ def main() -> None:
     template = TrialConfig.model_validate_json(Path(os.environ["RL_NATIVE_TRIAL_CONFIG"]).read_text())
     if template.install_only or template.verifier.disable:
         raise ValueError("Native RL requires agent execution and verification")
-    if template.environment.import_path != "yicloud_opensandbox:YiCloudOpenSandboxEnvironment":
-        raise ValueError("Native RL requires the prepared YiCloud OpenSandbox provider")
+    if template.environment.import_path not in NATIVE_BACKEND_IMPORTS.values():
+        raise ValueError("Native RL requires a prepared YiCloud OpenSandbox or Runfield provider")
     if template.agent.env.get("CC_OPIK_ENABLE_HOOK", "false").lower() != "false":
         raise ValueError("Native rollout supports Harbor-side Opik; realtime hook replay is not yet supported")
     from opik_trace_gate import opik_tracing_enabled
