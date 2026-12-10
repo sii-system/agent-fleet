@@ -142,6 +142,42 @@ class BackendLaunchTests(unittest.TestCase):
         self.assertIn("--dry-run", arguments)
         self.assertFalse((self.root / "injected").exists())
 
+    def test_require_prebuilt_routes_local_definitions_and_preserves_image_only_tasks(self):
+        task = self.root / "task"
+        task.mkdir()
+        digest_ref = "registry.example/project/task@sha256:" + "a" * 64
+        (task / "task.toml").write_text(f'[environment]\ndocker_image = "{digest_ref}"\n')
+        base = {
+            "HARBOR_TASK_IMAGE_REQUIRE_PREBUILT": "1",
+            "DATASET_PATH": str(self.root),
+            "HARBOR_INCLUDE_TASKS": "task",
+            "HARBOR_TASK_IMAGE_CLI": "/builder/task_cli.py",
+            "YICLOUD_HARBOR_HOST": "registry.example",
+            "YICLOUD_HARBOR_PROJECT": "terminal-bench21",
+        }
+        # Image-only task keeps its prebuilt task.toml digest without calling task_cli.py.
+        image_only = self.run_helper(
+            "image-plan", str(self.root / "bundle.json"),
+            HARBOR_ENVIRONMENT_TYPE="opensandbox", **base,
+        )
+        self.assertEqual(image_only.returncode, 0, image_only.stderr)
+        self.assertIn(f"export HARBOR_OPENSANDBOX_IMAGE_REF={digest_ref}", image_only.stdout)
+        self.assertIn("manager_args=()", image_only.stdout)
+
+        # Task with a local Dockerfile routes through task_cli.py instead of handing off a mutable tag.
+        (task / "environment").mkdir()
+        (task / "environment/Dockerfile").write_text("FROM scratch\n")
+        (task / "task.toml").write_text('[environment]\ndocker_image = "upstream.example/task:mutable"\n')
+        routed = self.run_helper(
+            "image-plan", str(self.root / "bundle.json"),
+            HARBOR_ENVIRONMENT_TYPE="runfield", **base,
+        )
+        self.assertEqual(routed.returncode, 0, routed.stderr)
+        arguments = self.evaluate(routed.stdout, "manager_args")
+        self.assertEqual(arguments[0], "/builder/task_cli.py")
+        self.assertEqual(arguments[arguments.index("--registry") + 1], "registry.example")
+        self.assertNotIn("upstream.example/task:mutable", routed.stdout)
+
     def test_native_and_failed_manager_results_emit_no_partial_assignments(self):
         native = self.run_helper(
             "image-plan", "unused.json", HARBOR_ENVIRONMENT_TYPE="opensandbox",

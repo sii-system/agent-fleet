@@ -7,6 +7,7 @@ readiness; task_cli.py continues to own image construction and publication.
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -31,6 +32,16 @@ def task_image_ref(config: Mapping[str, str]) -> str:
     task = Path(config.get("DATASET_PATH", "")) / config.get("HARBOR_INCLUDE_TASKS", "")
     if not (task / "task.toml").is_file():
         return ""
+    require_prebuilt = (
+        config.get("HARBOR_TASK_IMAGE_REQUIRE_PREBUILT", "").lower() in {"1", "true"}
+    )
+    has_local_definition = any(
+        (task / "environment" / name).is_file()
+        for name in ("Dockerfile", "docker-compose.yaml", "docker-compose.yml")
+    )
+    if require_prebuilt and has_local_definition:
+        # Resolve the prebuilt digest in the configured task registry.
+        return ""
     try:
         ref = load_task_image(task)
     except QzTemplateMappingError as error:
@@ -39,6 +50,12 @@ def task_image_ref(config: Mapping[str, str]) -> str:
         raise ImageSelectionError("failed to read Harbor task image from task.toml") from error
     if any(character.isspace() for character in ref):
         raise ImageSelectionError("task docker_image must be a single image reference")
+    if (
+        has_local_definition
+        and config.get("HARBOR_ENVIRONMENT_TYPE") == "runfield"
+        and not re.fullmatch(r"[^/@]+(?:/[^/@]+)+@sha256:[0-9a-f]{64}", ref)
+    ):
+        return ""
     return ref
 
 

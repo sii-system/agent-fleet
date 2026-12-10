@@ -9,14 +9,17 @@ from contextlib import ExitStack
 from pathlib import Path
 from unittest.mock import Mock, patch
 from urllib.error import HTTPError
+from urllib.parse import parse_qs, urlsplit
 from urllib.request import HTTPRedirectHandler
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import task_image_manager.registry as image_registry
 import task_image_manager.service_images as image_planner
+import task_image_manager.task_preparation as image_preparation
 from task_image_manager import task_cli as manager
 from task_image_manager.build_engine import image_build
+from task_image_manager.oci import normalize_oci_image_config
 
 
 class TaskImageResolutionTest(unittest.TestCase):
@@ -270,11 +273,146 @@ class TaskImageResolutionTest(unittest.TestCase):
                     operation.assert_called_once()
                     operation.reset_mock()
 
+    def test_prebuilt_only_cache_miss_never_builds_or_reads_credentials(self):
+        self.args.require_prebuilt = True
+        self.responses([])
+        with self.assertRaisesRegex(RuntimeError, "required prebuilt task image"):
+            self.prepare_image()
+        self.credentials.assert_not_called()
+        self.identity.assert_not_called()
+        self.build.assert_not_called()
+        self.copy.assert_not_called()
+
+    def test_prebuilt_only_skips_build_proxy_and_source_probes(self):
+        self.args.require_prebuilt = True
+        self.args.use_proxy = True
+        self.responses([self.artifact('main-aaaaaaaaaaaaaaaaaaaa')])
+        with (
+            patch.object(
+                image_preparation,
+                'select_build_sources',
+                side_effect=AssertionError('prebuilt-only must not probe build sources'),
+            ),
+            patch.object(
+                image_preparation,
+                'proxy_build_args',
+                side_effect=AssertionError('prebuilt-only must not require build proxy'),
+            ),
+        ):
+            image = self.prepare_image()
+        self.assertEqual(image['tag'], 'main-aaaaaaaaaaaaaaaaaaaa')
+        self.build.assert_not_called()
+
     def test_missing_repository_is_empty(self):
         self.opener.open.side_effect = HTTPError('https://registry.example', 404, 'missing', {}, None)
         target = manager.RegistryTarget('registry.example', 'test-project', self.task.name)
         client = manager.RegistryClient(target, Mock(tls_verify=True, username='', password=''))
         self.assertIsNone(client.latest_image('main', single_service=True))
+
+    def test_prebuilt_config_inspection_depends_on_registry_and_skopeo(self):
+        self.args.require_prebuilt = True
+        self.args.validate_image_hash = True
+        self.identity.side_effect = self.real_identity
+        tag = 'main-' + self.real_identity(self.environment)[:20]
+        digest_ref = f'registry.example/test-project/{self.task.name}@sha256:' + 'a' * 64
+        for registry_type, skopeo, resolved in (
+            ('runfield', None, False),
+            ('runfield', '/usr/bin/skopeo', True),
+            ('harbor', None, True),
+        ):
+            with (
+                self.subTest(registry=registry_type, skopeo=skopeo),
+                patch.dict(os.environ, HARBOR_TASK_IMAGE_REGISTRY_TYPE=registry_type),
+                patch.object(manager.RegistryClient, 'list_artifacts', return_value=[self.artifact(tag)]),
+                patch.object(image_planner.shutil, 'which', return_value=skopeo),
+                patch.object(image_registry.subprocess, 'run', side_effect=AssertionError('unexpected subprocess')),
+            ):
+                self.config.reset_mock()
+                image = self.prepare_image()
+                self.assertEqual(image['digest_ref'], digest_ref)
+                self.assertIs(image['config_resolved'], resolved)
+                if resolved:
+                    self.config.assert_called_once_with(digest_ref)
+                    self.assertEqual(image['config'], self.config.return_value)
+                else:
+                    self.config.assert_not_called()
+                    self.assertEqual(image['config'], normalize_oci_image_config({}))
+
+    def test_runfield_catalog_is_filtered_and_translated(self):
+        publisher = Mock(
+            tls_verify=False,
+            username="fake-user",
+            password="fake-password",
+        )
+        target = manager.RegistryTarget(
+            "registry.example:8080", "test-project", self.task.name
+        )
+        client = manager.RegistryClient(target, publisher, registry_type="runfield")
+        self.opener.open.side_effect = [
+            io.BytesIO(
+                json.dumps(
+                    {
+                        "items": [
+                            {
+                                "repository": target.repository,
+                                "digest": "sha256:" + "a" * 64,
+                                "state": "ready",
+                                "tags": ["main-" + "1" * 20],
+                                "updated": 1_788_220_800,
+                            },
+                            {
+                                "repository": target.repository,
+                                "digest": "sha256:" + "b" * 64,
+                                "state": "converting",
+                                "tags": ["not-ready"],
+                                "updated": 1_788_220_901,
+                            },
+                            {
+                                "repository": target.repository + "-other",
+                                "digest": "sha256:" + "c" * 64,
+                                "state": "ready",
+                                "tags": ["other"],
+                                "updated": 1_788_220_902,
+                            },
+                        ],
+                        "next_offset": 50,
+                    }
+                ).encode()
+            ),
+            io.BytesIO(
+                json.dumps(
+                    {
+                        "items": [
+                            {
+                                "repository": target.repository,
+                                "digest": "sha256:" + "d" * 64,
+                                "state": "ready",
+                                "tags": ["main-" + "2" * 20],
+                                "updated": 1_788_220_900,
+                            }
+                        ],
+                        "next_offset": 0,
+                    }
+                ).encode()
+            ),
+        ]
+
+        selected = client.latest_image("main", single_service=True)
+
+        self.assertEqual(selected["artifact_digest"], "sha256:" + "d" * 64)
+        self.assertEqual(self.opener.open.call_count, 2)
+        expected = "Basic " + base64.b64encode(
+            b"fake-user:fake-password"
+        ).decode()
+        for call, offset in zip(self.opener.open.call_args_list, ("0", "50"), strict=True):
+            request = call.args[0]
+            url = urlsplit(request.full_url)
+            self.assertEqual(url._replace(query="").geturl(), "http://registry.example:8080/api/artifacts")
+            self.assertEqual(parse_qs(url.query), {
+                "project": ["test-project"], "q": [self.task.name],
+                "state": ["ready"], "kind": ["image"], "offset": [offset],
+            })
+            self.assertEqual(request.get_header("Authorization"), expected)
 
     def test_query_errors_never_fall_back_to_build(self):
         self.credentials.side_effect = None
@@ -311,9 +449,13 @@ class TaskImageResolutionTest(unittest.TestCase):
                         'main-' + identity[:20], '2026-09-02T00:00:00Z', 'b'
                     )]).encode()),
                 ]
-                with patch.object(manager.SkopeoPublisher, 'inspect_config', self.real_inspect_config), patch.object(
-                    image_registry.subprocess, 'run', return_value=Mock(returncode=0, stdout='{"config": {}}', stderr='')
-                ) as run, patch('sys.stderr', new_callable=io.StringIO) as stderr:
+                with (
+                    patch.object(manager.SkopeoPublisher, 'inspect_config', self.real_inspect_config),
+                    patch.object(
+                        image_registry.subprocess, 'run', return_value=Mock(returncode=0, stdout='{"config": {}}', stderr='')
+                    ) as run,
+                    patch('sys.stderr', new_callable=io.StringIO) as stderr,
+                ):
                     image = self.prepare_image()
                 self.assertEqual(image['artifact_digest'], 'sha256:' + 'b' * 64)
                 self.credentials.assert_called_once_with(self.args.docker_config, self.args.registry)
@@ -398,10 +540,36 @@ class TaskImageResolutionTest(unittest.TestCase):
         target = manager.RegistryTarget('registry.example', 'test-project', self.task.name)
         publisher = manager.SkopeoPublisher(target, '', '', tls_verify=True)
         self.addCleanup(publisher.close)
-        with patch.object(image_registry.subprocess, 'run', return_value=Mock(returncode=0, stdout='{"config": {}}', stderr='')) as run:
+        with patch.object(
+            image_registry.subprocess, 'run', return_value=Mock(returncode=0, stdout='{"config": {}}', stderr='')
+        ) as run:
             publisher.login()
             run.assert_not_called()
             self.real_inspect_config(publisher, 'registry.example/test-project/image:latest')
             command = run.call_args.args[0]
             authfile = Path(command[command.index('--authfile') + 1])
             self.assertEqual(json.loads(authfile.read_text()), {'auths': {}})
+
+    def test_multi_tag_runfield_artifact_resolves_matching_content_tag(self):
+        self.args.validate_image_hash = True
+        self.args.require_prebuilt = True
+        self.identity.side_effect = self.real_identity
+        expected_tag = 'main-' + self.real_identity(self.environment)[:20]
+        # Older alias sorts lexicographically after expected_tag on the same artifact.
+        self.responses(
+            [
+                {
+                    'digest': 'sha256:' + 'b' * 64,
+                    'push_time': '2026-09-02T00:00:00Z',
+                    'tags': [
+                        {'name': 'main-ffffffffffffffffffff', 'push_time': '2026-09-02T00:00:00Z'},
+                        {'name': expected_tag, 'push_time': '2026-09-02T00:00:00Z'},
+                    ],
+                }
+            ]
+        )
+        image = self.prepare_image()
+        self.assertEqual(image['tag'], expected_tag)
+        self.assertEqual(image['artifact_digest'], 'sha256:' + 'b' * 64)
+        self.opener.open.assert_called_once()
+        self.build.assert_not_called()

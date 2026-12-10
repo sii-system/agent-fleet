@@ -306,9 +306,10 @@ prepare_opensandbox_image_ref() {
   if [[ -z "$manager_python" || ! -x "$manager_python" ]]; then
     manager_python="$(command -v python3)"
   fi
-  if [[ "$HARBOR_DRY_RUN" != "1" ]]; then
-    ensure_docker_daemon
-  fi
+  case "${HARBOR_TASK_IMAGE_REQUIRE_PREBUILT:-0}" in
+    1|[Tt][Rr][Uu][Ee]) ;;
+    *) [[ "$HARBOR_DRY_RUN" == "1" ]] || ensure_docker_daemon ;;
+  esac
   local image_ref
   echo "[INFO] preparing Harbor task image for task: $HARBOR_INCLUDE_TASKS" >&2
   if ! image_ref="$("$manager_python" "${manager_args[@]}")"; then
