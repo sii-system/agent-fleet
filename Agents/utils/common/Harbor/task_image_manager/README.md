@@ -51,6 +51,17 @@ cache validation, manifest consumers, and recovery after moving machines.
 See [Build engine](build_engine/README.md) for build inputs, rendering
 strategies, and the BuildKit frontend.
 
+For consumers that must never build, use `--require-prebuilt` or
+`HARBOR_TASK_IMAGE_REQUIRE_PREBUILT=1`. The manager resolves and validates the
+remote content-derived tag, writes the immutable Bundle, and fails on a cache
+miss. Prebuilt image resolution requires neither Docker nor Buildx.
+
+`HARBOR_TASK_IMAGE_REGISTRY_TYPE=runfield` selects Runfield's authenticated
+`/api/artifacts` catalog instead of Harbor's `/api/v2.0` artifact endpoint.
+When Skopeo is absent, the manager skips local config inspection for prebuilt
+Runfield images because Runfield resolves the OCI image config server-side.
+For the internal Runfield HTTP endpoint, set `YICLOUD_HARBOR_TLS_VERIFY=0`.
+
 ## Task CLI
 
 Integration calls the CLI directly:
