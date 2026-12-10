@@ -72,9 +72,9 @@ No Harbor source changes are required.
 
 ### Native RL Queue (Experimental)
 
-For Claude Code with YiCloud OpenSandbox, the same switch also selects one
-native `TrialQueue` worker per submission instead of per-request Harbor
-processes. The existing `/run_trial` API and result files are unchanged.
+For Claude Code with YiCloud OpenSandbox or Runfield,
+`HARBOR_NATIVE_CONCURRENCY=1` selects one native `TrialQueue` worker per
+submission. The rollout listener queues `/run_trial` requests for this worker.
 
 Set `ROLLOUT=1`, `RL_MAX_CONCURRENT=500`, and `RL_NATIVE_TRIAL_CONFIG` to a
 host-prepared Harbor `TrialConfig` JSON with validated agent settings, cached
@@ -85,6 +85,12 @@ headers, sampling and budgets on independent copies. They do not change the
 worker's environment. One worker serves one prepared dataset/backend and one
 Opik project. Use a fresh queue after a crash; reconcile unfinished trials and
 sandboxes before restarting. Native retries are disabled.
+
+For Runfield, set `RL_ENVIRONMENT_TYPE=runfield` and use a template prepared
+with the Runfield backend. Configure controller access and Toolkit digests as
+for a normal Runfield launch. Omit template image overrides to let each task
+select its own published image digest. Set `PYTEST_XDIST_AUTO_NUM_WORKERS` in
+the template's `verifier.env` to cap pytest-xdist auto workers.
 
 Harbor-side Opik tracing uses the same `track_harbor()` integration as
 `opik harbor run`. Set `OPIK_URL` and `OPIK_PROJECT_NAME`; keep
