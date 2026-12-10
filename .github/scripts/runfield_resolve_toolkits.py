@@ -69,47 +69,75 @@ def _validate_configured(raw: str) -> list[str]:
     return parsed
 
 
-def _fetch_toolkits(
+def _get_json(opener: Any, url: str, token: str, *, label: str) -> Any:
+    request = Request(url, method="GET")
+    request.add_unredirected_header("Authorization", f"Basic {token}")
+    try:
+        with opener.open(request, timeout=15) as response:
+            raw = response.read(_MAX_RESPONSE_BYTES + 1)
+    except HTTPError as error:
+        raise ToolkitResolveError(
+            f"Runfield Registry {label} returned HTTP {error.code}"
+        ) from None
+    except (URLError, OSError):
+        raise ToolkitResolveError(f"Runfield Registry {label} request failed") from None
+    if len(raw) > _MAX_RESPONSE_BYTES:
+        raise ToolkitResolveError(f"Runfield Registry {label} response too large")
+    try:
+        return json.loads(raw)
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise ToolkitResolveError(
+            f"Runfield Registry {label} returned invalid JSON"
+        ) from error
+
+
+def _list_toolkit_projects(opener: Any, origin: str, token: str) -> list[str]:
+    payload = _get_json(
+        opener,
+        f"{origin}/api/projects?{urlencode({'kind': 'toolkit'})}",
+        token,
+        label="/api/projects",
+    )
+    if not isinstance(payload, list) or not all(isinstance(p, str) for p in payload):
+        raise ToolkitResolveError("Runfield Registry /api/projects returned invalid data")
+    if payload:
+        return payload
+    fallback = _get_json(opener, f"{origin}/api/projects", token, label="/api/projects")
+    if not isinstance(fallback, list) or not all(isinstance(p, str) for p in fallback):
+        raise ToolkitResolveError("Runfield Registry /api/projects returned invalid data")
+    return fallback
+
+
+def _fetch_project_toolkits(
     opener: Any,
     origin: str,
-    username: str,
-    password: str,
+    token: str,
+    project: str,
     query_text: str = "",
 ) -> list[dict[str, Any]]:
-    token = base64.b64encode(f"{username}:{password}".encode()).decode("ascii")
     items: list[dict[str, Any]] = []
     offset = 0
     seen_offsets: set[int] = set()
     for _ in range(100):
         seen_offsets.add(offset)
-        params: dict[str, object] = {"offset": offset}
+        params: dict[str, object] = {
+            "project": project,
+            "kind": "toolkit",
+            "state": "ready",
+            "offset": offset,
+        }
         if query_text:
             params["q"] = query_text
-        request = Request(f"{origin}/api/toolkits?{urlencode(params)}", method="GET")
-        request.add_unredirected_header("Authorization", f"Basic {token}")
-        try:
-            with opener.open(request, timeout=15) as response:
-                raw = response.read(_MAX_RESPONSE_BYTES + 1)
-        except HTTPError as error:
-            raise ToolkitResolveError(
-                f"Runfield Registry /api/toolkits returned HTTP {error.code}"
-            ) from None
-        except (URLError, OSError):
-            raise ToolkitResolveError(
-                "Runfield Registry /api/toolkits request failed"
-            ) from None
-        if len(raw) > _MAX_RESPONSE_BYTES:
-            raise ToolkitResolveError("Runfield Registry /api/toolkits response too large")
-        try:
-            payload = json.loads(raw)
-        except (UnicodeDecodeError, json.JSONDecodeError) as error:
-            raise ToolkitResolveError(
-                "Runfield Registry /api/toolkits returned invalid JSON"
-            ) from error
+        payload = _get_json(
+            opener,
+            f"{origin}/api/artifacts?{urlencode(params)}",
+            token,
+            label="/api/artifacts",
+        )
         batch = payload.get("items") if isinstance(payload, dict) else None
         if not isinstance(batch, list):
             raise ToolkitResolveError(
-                "Runfield Registry /api/toolkits response is missing items"
+                "Runfield Registry /api/artifacts response is missing items"
             )
         items.extend(item for item in batch if isinstance(item, dict))
         next_offset = payload.get("next_offset", 0)
@@ -117,10 +145,10 @@ def _fetch_toolkits(
             return items
         if type(next_offset) is not int or next_offset <= offset or next_offset in seen_offsets:
             raise ToolkitResolveError(
-                "Runfield Registry /api/toolkits returned an invalid next_offset"
+                "Runfield Registry /api/artifacts returned an invalid next_offset"
             )
         offset = next_offset
-    raise ToolkitResolveError("Runfield Registry /api/toolkits exceeded page limit")
+    raise ToolkitResolveError("Runfield Registry /api/artifacts exceeded page limit")
 
 
 def _tag_matches_version(tag: str, version: str) -> bool:
@@ -193,10 +221,15 @@ def resolve_toolkits(
     if not username or not password:
         raise ToolkitResolveError("RUNFIELD_USER and RUNFIELD_PASSWORD are required")
     origin, authority = _origin(endpoint, allow_insecure_http=allow_insecure_http)
+    token = base64.b64encode(f"{username}:{password}".encode()).decode("ascii")
     transport = opener or build_opener(ProxyHandler({}), _NoRedirect())
-    items = _fetch_toolkits(transport, origin, username, password, query_text=agent)
+    projects = _list_toolkit_projects(transport, origin, token)
+    items: list[dict[str, Any]] = []
+    for project in projects:
+        items.extend(_fetch_project_toolkits(transport, origin, token, project, query_text=agent))
     if not items:
-        items = _fetch_toolkits(transport, origin, username, password, query_text="")
+        for project in projects:
+            items.extend(_fetch_project_toolkits(transport, origin, token, project, query_text=""))
     reference, version_match = _select_toolkit(
         items, authority=authority, agent=agent, version=version
     )
