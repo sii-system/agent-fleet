@@ -125,6 +125,7 @@ PY
                         "API_KEY": "fake-nightly-key", "OPIK_URL": "",
                         "AGENT": "claude-code", "BENCHMARK": "scale-ai/swe-atlas-qna",
                         "WORKERS": "1", "TOTAL_WORKERS": "1", "TASKS": "",
+                        "HARBOR_ENVIRONMENT_TYPE": "docker",
                         "OUTPUT_PATH": f"{tmp}/run", "RUNNER_TEMP": tmp,
                         "GITHUB_OUTPUT": f"{tmp}/output", "BENCHMARK_TIMEOUT": "1m",
                     },
