@@ -4,7 +4,7 @@ name: Harbor Terminal-Bench 2.1 Nightly
   workflow_dispatch:
     inputs:
       tasks:
-        description: Comma-separated tb21 task names; empty runs the canary set
+        description: Comma-separated tb21 task names, or 'all' for full set; empty runs the canary set
         required: false
         type: string
       agent:
@@ -13,9 +13,15 @@ name: Harbor Terminal-Bench 2.1 Nightly
         default: claude-code
         type: string
       workers:
-        description: Concurrency; empty derives from host capacity
+        description: Concurrency; empty uses RUNFIELD_NIGHTLY_WORKERS or 40
         required: false
         type: string
+      backend:
+        description: Runfield uses container runners; Docker is the rollback path
+        required: false
+        default: runfield
+        type: choice
+        options: [runfield, docker]
   schedule:
     - cron: "37 18 * * *"
 
@@ -29,9 +35,9 @@ concurrency:
 jobs:
   e2e:
     name: Harbor terminalbench21 e2e
-    runs-on: [self-hosted, Linux, X64, bare-metal]
+    runs-on: ${{ fromJSON((inputs.backend || 'runfield') == 'runfield' && '["self-hosted","Linux","X64","container"]' || '["self-hosted","Linux","X64","bare-metal"]') }}
     environment: self-hosted-env
-    timeout-minutes: 480
+    timeout-minutes: ${{ (inputs.backend || 'runfield') == 'runfield' && 240 || 480 }}
 
     steps:
       - name: Repair stale Harbor artifact permissions
@@ -73,28 +79,34 @@ jobs:
           python3 .github/scripts/harbor_nightly_preflight.py --agent "${INPUT_AGENT:-claude-code}"
 
       - name: Validate prerequisites
+        env:
+          BACKEND: ${{ inputs.backend || 'runfield' }}
         run: |
           set -euo pipefail
-          export AGENT_FLEET_REQUIRE_DOCKER=1
+          backend="${BACKEND:-runfield}"
+          if [[ "$backend" == "docker" ]]; then
+            export AGENT_FLEET_REQUIRE_DOCKER=1
+          else
+            export AGENT_FLEET_REQUIRE_DOCKER=0
+          fi
           # shellcheck source=scripts/prerequisites.sh
           source scripts/prerequisites.sh
           agent_fleet_bootstrap_setup_prerequisites
-          if ! docker buildx version; then
-            echo "::error::Docker Buildx is required; install docker-buildx on this runner" >&2
-            exit 1
-          fi
-          # Harbor's dependency-cache builder packages a Python 3.12 runtime
-          # for task containers. The generic prerequisite check only requires
-          # Python 3.9+, so check this pinned builder explicitly before Harbor
-          # opens its Zellij session.
-          required_python="${PYTHON_BIN:-python3.12}"
-          if ! command -v "$required_python" >/dev/null 2>&1; then
-            echo "::error::Harbor requires $required_python to prepare its dependency cache" >&2
-            exit 1
-          fi
-          if ! "$required_python" -c 'import sys; raise SystemExit(sys.version_info[:2] != (3, 12))'; then
-            echo "::error::Harbor dependency-cache builder requires Python 3.12, got $($required_python --version 2>&1)" >&2
-            exit 1
+          if [[ "$backend" == "docker" ]]; then
+            if ! docker buildx version; then
+              echo "::error::Docker Buildx is required; install docker-buildx on this runner" >&2
+              exit 1
+            fi
+            # Docker trials package a Python 3.12 dependency cache.
+            required_python="${PYTHON_BIN:-python3.12}"
+            if ! command -v "$required_python" >/dev/null 2>&1; then
+              echo "::error::Harbor requires $required_python to prepare its dependency cache" >&2
+              exit 1
+            fi
+            if ! "$required_python" -c 'import sys; raise SystemExit(sys.version_info[:2] != (3, 12))'; then
+              echo "::error::Harbor dependency-cache builder requires Python 3.12, got $($required_python --version 2>&1)" >&2
+              exit 1
+            fi
           fi
           # Refresh this workflow's runner when repository dependency pins change.
           # Keep it separate from other workloads on the shared host.
@@ -111,12 +123,24 @@ jobs:
       - name: Check host capacity
         id: capacity
         env:
-          REQUESTED_WORKERS: ${{ inputs.workers }}
+          BACKEND: ${{ inputs.backend || 'runfield' }}
+          REQUESTED_WORKERS: ${{ inputs.workers || (((inputs.backend || 'runfield') == 'runfield') && (vars.RUNFIELD_NIGHTLY_WORKERS || '40')) || '' }}
         run: |
           set -euo pipefail
-          python3 .github/scripts/e2e_worker_capacity.py --requested "${REQUESTED_WORKERS:-}"
+          if [[ "${BACKEND:-runfield}" == "runfield" ]]; then
+            workers="${REQUESTED_WORKERS:-40}"
+            if [[ ! "$workers" =~ ^[1-9][0-9]?$ ]] || (( workers > 64 )); then
+              echo "::error::Runfield workers must be an integer between 1 and 64" >&2
+              exit 1
+            fi
+            printf 'workers=%s\n' "$workers" >> "$GITHUB_OUTPUT"
+            printf 'Runfield remote concurrency: %s workers\n' "$workers"
+          else
+            python3 .github/scripts/e2e_worker_capacity.py --requested "${REQUESTED_WORKERS:-}"
+          fi
 
       - name: Check disk headroom
+        if: ${{ (inputs.backend || 'runfield') == 'docker' }}
         env:
           MINIMUM_FREE_GB: "200"
         run: |
@@ -140,23 +164,35 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           INPUT_TASKS: ${{ inputs.tasks }}
           INPUT_AGENT: ${{ inputs.agent }}
+          INPUT_BACKEND: ${{ inputs.backend }}
           RUN_ID: e2e-${{ github.run_id }}-${{ github.run_attempt }}
           CANARY_TASKS: fix-git,filter-js-from-html,sqlite-db-truncate,openssl-selfsigned-cert
         run: |
           set -euo pipefail
           if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
-            tasks="${INPUT_TASKS:-$CANARY_TASKS}"
+            if [[ "${INPUT_TASKS:-}" == "all" ]]; then
+              tasks=""
+            else
+              tasks="${INPUT_TASKS:-$CANARY_TASKS}"
+            fi
           else
             tasks=""
           fi
           agent="${INPUT_AGENT:-claude-code}"
+          backend="${INPUT_BACKEND:-runfield}"
+          tasks="$(python3 .github/scripts/runfield_terminalbench_tasks.py --tasks="$tasks" | paste -sd, -)"
           case "$agent" in
             claude-code|opencode) ;;
             *) echo "::error::unsupported agent: $agent" >&2; exit 1 ;;
           esac
+          case "$backend" in
+            runfield|docker) ;;
+            *) echo "::error::unsupported backend: $backend" >&2; exit 1 ;;
+          esac
           {
             printf 'tasks=%s\n' "$tasks"
             printf 'agent=%s\n' "$agent"
+            printf 'backend=%s\n' "$backend"
             printf 'run_id=%s\n' "$RUN_ID"
             printf 'output_path=%s/runs/%s\n' "$GITHUB_WORKSPACE" "$RUN_ID"
           } >> "$GITHUB_OUTPUT"
@@ -171,24 +207,39 @@ jobs:
             echo "::error::HARBOR_N_ATTEMPTS must be a positive integer, got: $attempts" >&2
             exit 1
           fi
-          if [[ -n "$tasks" ]]; then
-            task_count="$(printf '%s' "$tasks" | tr ',' '\n' | grep -c '[^[:space:]]')"
-          else
-            task_count="$(grep -c '[^[:space:]]' Tasks/Terminal-bench-2/harbor_terminalbench21_tasks.txt)"
-          fi
+          IFS=',' read -r -a selected <<< "$tasks"
+          task_count="${#selected[@]}"
           expected=$(( task_count * attempts ))
           printf 'expected_trials=%s\n' "$expected" >> "$GITHUB_OUTPUT"
           printf 'expecting %s trials (%s tasks x %s attempts)\n' "$expected" "$task_count" "$attempts"
 
+      - name: Materialize Terminal-Bench for Runfield
+        id: dataset
+        if: ${{ steps.params.outputs.backend == 'runfield' }}
+        run: |
+          set -euo pipefail
+          export_root="$(mktemp -d "${RUNNER_TEMP}/terminalbench21.XXXXXX")"
+          "$HARBOR_RUNNER_HOST_DIR/bin/harbor" download \
+            terminal-bench/terminal-bench-2-1 \
+            --output-dir "$export_root" \
+            --export
+          dataset="$export_root/terminal-bench-2-1"
+          if [[ ! -d "$dataset" ]]; then
+            echo "::error::Harbor did not export Terminal-Bench to $dataset" >&2
+            exit 1
+          fi
+          printf 'path=%s\n' "$dataset" >> "$GITHUB_OUTPUT"
+
       - name: Validate task selection
         if: ${{ steps.params.outputs.tasks != '' }}
         env:
+          TASKSET: ${{ steps.dataset.outputs.path || 'terminalbench21' }}
           TASKS: ${{ steps.params.outputs.tasks }}
           AGENT: ${{ steps.params.outputs.agent }}
         run: |
           set -euo pipefail
           scripts/run_fleet.sh \
-            --taskset terminalbench21 \
+            --taskset "$TASKSET" \
             --agent "$AGENT" \
             --task "$TASKS" \
             --validate-task-selection
@@ -197,6 +248,27 @@ jobs:
         id: harbor
         env:
           HARBOR_CLAUDE_CODE_DIR: ${{ github.workspace }}/Agents/Harbor-claude-code
+          HARBOR_ENVIRONMENT_TYPE: ${{ steps.params.outputs.backend }}
+          RUNFIELD_CONTROLLER_ENDPOINT: http://10.254.73.22:8080
+          RUNFIELD_CONTROLLER_ALLOW_INSECURE_HTTP: "1"
+          RUNFIELD_USER: ${{ steps.params.outputs.backend == 'runfield' && (secrets.RUNFIELD_USER || vars.RUNFIELD_USER) || '' }}
+          RUNFIELD_PASSWORD: ${{ steps.params.outputs.backend == 'runfield' && secrets.RUNFIELD_PASSWORD || '' }}
+          RUNFIELD_TOOLKITS_CONFIGURED: ${{ vars.RUNFIELD_TOOLKITS }}
+          RUNFIELD_SANDBOX_TTL_SECONDS: "5400"
+          YICLOUD_HARBOR_HOST: 10.254.73.22:8080
+          YICLOUD_HARBOR_PROJECT: terminal-bench21
+          YICLOUD_HARBOR_TLS_VERIFY: "0"
+          HARBOR_TASK_IMAGE_REGISTRY_TYPE: runfield
+          HARBOR_TASK_IMAGE_REQUIRE_PREBUILT: "1"
+          HARBOR_TASK_IMAGE_VALIDATE_HASH: "1"
+          HARBOR_OPENSANDBOX_IMAGE_REF: ""
+          HARBOR_OPENSANDBOX_BUNDLE_MANIFEST: ""
+          HARBOR_NATIVE_CONCURRENCY: "0"
+          HARBOR_TASK_IMAGE_CACHE_ROOT: ${{ runner.temp }}/harbor-nightly-task-images
+          OPENCODE_VERSION: ${{ vars.RUNFIELD_OPENCODE_VERSION || '1.19.5' }}
+          HARBOR_TASK_IMAGE_BENCHMARK: terminalbench21
+          HARBOR_VERIFIER_BENCHMARK: terminalbench21
+          RUNFIELD_DATASET_PATH: ${{ steps.dataset.outputs.path }}
           BASE_URL_RAW: ${{ vars.LLM_REVIEW_BASE_URL }}
           API_KEY: ${{ secrets.LLM_REVIEW_API_KEY }}
           MODEL: ${{ vars.HARBOR_NIGHTLY_MODEL || vars.LLM_REVIEW_MODEL }}
@@ -211,16 +283,38 @@ jobs:
           ZELLIJ_SESSION_NAME: ${{ steps.params.outputs.run_id }}
           HARBOR_TIMEOUT_MULTIPLIER: "1.0"
           HARBOR_AGENT_SETUP_TIMEOUT_MULTIPLIER: "2.0"
-          HARBOR_RETRY_EXCLUDE_EXCEPTIONS: RewardFileNotFoundError,RewardFileEmptyError,VerifierOutputParseError,AgentSetupTimeoutError
+          HARBOR_RETRY_EXCLUDE_EXCEPTIONS: RewardFileNotFoundError,RewardFileEmptyError,VerifierOutputParseError,AgentSetupTimeoutError,AgentTimeoutError,VerifierTimeoutError
           HARBOR_ONLINE_ANALYSIS: "1"
           HARBOR_ANALYZER_ENABLED: "1"
           HARBOR_ZELLIJ_KEEP_ON_FAILURE: "0"
-          BENCHMARK_TIMEOUT: 450m
+          BENCHMARK_TIMEOUT: ${{ steps.params.outputs.backend == 'runfield' && '180m' || '450m' }}
         run: |
           set -euo pipefail
           if [[ -z "$API_KEY" ]]; then
             echo "::error::LLM_REVIEW_API_KEY is empty; is the job missing the self-hosted-env environment?" >&2
             exit 1
+          fi
+          if [[ "$HARBOR_ENVIRONMENT_TYPE" == "runfield" ]]; then
+            : "${RUNFIELD_USER:?Runfield requires RUNFIELD_USER}" "${RUNFIELD_PASSWORD:?Runfield requires RUNFIELD_PASSWORD}"
+            export NO_PROXY="${NO_PROXY:-${no_proxy:-}},10.254.73.22"
+            export no_proxy="$NO_PROXY"
+            export YICLOUD_HARBOR_USERNAME="$RUNFIELD_USER" YICLOUD_HARBOR_PASSWORD="$RUNFIELD_PASSWORD"
+            agent_version=""
+            if [[ "$AGENT" == "claude-code" ]]; then
+              agent_version="${CLAUDE_CODE_VERSION:-2.1.90}"
+            elif [[ "$AGENT" == "opencode" ]]; then
+              agent_version="${OPENCODE_VERSION:-}"
+            fi
+            RUNFIELD_TOOLKITS="$(
+              python3 .github/scripts/runfield_resolve_toolkits.py \
+                --endpoint "$RUNFIELD_CONTROLLER_ENDPOINT" \
+                --allow-insecure-http \
+                --agent "$AGENT" \
+                --version "$agent_version" \
+                --configured "${RUNFIELD_TOOLKITS_CONFIGURED:-}"
+            )"
+            export RUNFIELD_TOOLKITS
+            printf 'Resolved RUNFIELD_TOOLKITS=%s\n' "$RUNFIELD_TOOLKITS"
           fi
           export BASE_URL="${BASE_URL_RAW%/chat/completions}"
           export TOTAL_WORKERS="$WORKERS"
@@ -243,45 +337,71 @@ jobs:
           # healthy run as a missing summary.txt.
           export OUTPUT_PATH
 
-          command=(scripts/run_fleet.sh --taskset terminalbench21 --agent "$AGENT" --workers "$WORKERS")
-          if [[ -n "$TASKS" ]]; then
-            command+=(--task "$TASKS")
+          taskset=terminalbench21
+          if [[ "$HARBOR_ENVIRONMENT_TYPE" == "runfield" ]]; then
+            if [[ -z "$RUNFIELD_DATASET_PATH" ]]; then
+              echo "::error::Runfield Terminal-Bench dataset was not materialized" >&2
+              exit 1
+            fi
+            taskset="$RUNFIELD_DATASET_PATH"
           fi
+          command=(scripts/run_fleet.sh --taskset "$taskset" --agent "$AGENT" --workers "$WORKERS")
+          command+=(--task "$TASKS")
 
+          # Foreground start.sh kills its session on TERM/HUP. Detach the panes
+          # so interrupting this wait leaves their shutdown to Clean up.
           timeout_marker="${RUNNER_TEMP}/harbor-benchmark-timeout"
           rm -f "$timeout_marker"
           status=0
-          timeout --signal=TERM --kill-after=5m "$BENCHMARK_TIMEOUT" \
-            bash -c '
-              marker="$1"
-              shift
-              child=""
-              trap '\''touch "$marker"; [[ -z "$child" ]] || kill -TERM "$child" 2>/dev/null || true'\'' TERM
-              "$@" &
-              child=$!
-              child_status=0
-              while kill -0 "$child" 2>/dev/null; do
-                wait "$child" || child_status=$?
+          timeout --kill-after=5m "$BENCHMARK_TIMEOUT" bash -euo pipefail -c '
+            marker="$1"
+            shift
+            trap '\''touch "$marker"; exit 143'\'' TERM
+            runtime="${RUNTIME_DIR:-$OUTPUT_PATH/runtime/$AGENT}"
+            export HARBOR_ANALYZER_SUPERVISOR_ID_FILE="${HARBOR_ANALYZER_SUPERVISOR_ID_FILE:-$runtime/harbor-analyzer-supervisor.identity}"
+            export HARBOR_BENCHMARK_EXIT_FILE="${HARBOR_BENCHMARK_EXIT_FILE:-$runtime/harbor-benchmark.exit}"
+            "$@" --detach
+            while zellij --session "$ZELLIJ_SESSION_NAME" action query-tab-names >/dev/null 2>&1; do
+              sleep 2
+            done
+
+            # The detached supervisor publishes the joint summary after the panes exit.
+            if [[ -s "$HARBOR_ANALYZER_SUPERVISOR_ID_FILE" ]]; then
+              source Agents/utils/common/Harbor/env/lifecycle.sh
+              supervisor=$(harbor_identity_file_value "$HARBOR_ANALYZER_SUPERVISOR_ID_FILE" pid)
+              while harbor_analyzer_supervisor_pid_matches_run "$supervisor" &&
+                    [[ "$(ps -o stat= -p "$supervisor")" != Z* ]]; do
+                sleep 1
               done
-              exit "$child_status"
-            ' bash "$timeout_marker" \
-            script -e -q -c "$(printf '%q ' "${command[@]}")" /dev/null || status=$?
+            fi
+            if [[ -f "$OUTPUT_PATH/summary.txt" ]]; then
+              cat "$OUTPUT_PATH/summary.txt"
+            fi
+            if [[ "$HARBOR_ENVIRONMENT_TYPE" == docker ]]; then
+              [[ -s "$HARBOR_BENCHMARK_EXIT_FILE" ]]
+              exit "$(cat "$HARBOR_BENCHMARK_EXIT_FILE")"
+            fi
+            [[ -s "$OUTPUT_PATH/summary.txt" ]]
+          ' bash "$timeout_marker" "${command[@]}" || status=$?
           if [[ -f "$timeout_marker" ]]; then
             echo "::error::Harbor exceeded its $BENCHMARK_TIMEOUT benchmark budget"
-            # Stop detached workers before health evaluation and artifact staging.
-            zellij kill-session "$ZELLIJ_SESSION_NAME" >/dev/null 2>&1 || true
+            rm -f "$timeout_marker"
           fi
-          rm -f "$timeout_marker"
           printf 'status=%s\n' "$status" >> "$GITHUB_OUTPUT"
           printf 'Harbor exit status: %s\n' "$status"
 
       - name: Clean up
         if: always()
         env:
+          OUTPUT_PATH: ${{ steps.params.outputs.output_path }}
           ZELLIJ_SESSION_NAME: ${{ steps.params.outputs.run_id }}
         run: |
           set -euo pipefail
-          # The run step pinned this name; Harbor's own default contains no RUN_ID.
+          [[ -n "${ZELLIJ_SESSION_NAME:-}" ]] || exit 0
+          drain_status=0
+          if [[ -d "${OUTPUT_PATH:-}" ]]; then
+            python3 .github/scripts/harbor_e2e_drain.py || drain_status=$?
+          fi
           zellij kill-session "$ZELLIJ_SESSION_NAME" >/dev/null 2>&1 || true
           zellij delete-session "$ZELLIJ_SESSION_NAME" >/dev/null 2>&1 || true
           # Deliberately no container pruning. `docker container prune` removes
@@ -293,6 +413,7 @@ jobs:
           # its own trial containers; leftovers are an operator concern, not
           # something this job should guess at on a shared host.
           docker ps -a --format '{{.Names}}\t{{.Status}}' 2>/dev/null | head -20 || true
+          exit "$drain_status"
 
       - name: Repair Harbor artifact permissions
         id: permissions
@@ -336,6 +457,7 @@ jobs:
         env:
           API_KEY: ${{ secrets.LLM_REVIEW_API_KEY }}
           OPIK_API_KEY: ${{ secrets.OPIK_API_KEY }}
+          RUNFIELD_PASSWORD: ${{ steps.params.outputs.backend == 'runfield' && secrets.RUNFIELD_PASSWORD || '' }}
           OUTPUT_PATH: ${{ steps.params.outputs.output_path }}
         run: |
           set -euo pipefail
@@ -356,6 +478,7 @@ jobs:
         env:
           API_KEY: ${{ secrets.LLM_REVIEW_API_KEY }}
           OPIK_API_KEY: ${{ secrets.OPIK_API_KEY }}
+          RUNFIELD_PASSWORD: ${{ steps.params.outputs.backend == 'runfield' && secrets.RUNFIELD_PASSWORD || '' }}
           OUTPUT_PATH: ${{ steps.params.outputs.output_path }}
         run: |
           set -euo pipefail
@@ -368,38 +491,7 @@ jobs:
           rm -rf "$staged"
           mkdir -p "$staged"
           cp -R "$OUTPUT_PATH/." "$staged/"
-          while IFS= read -r -d '' file; do
-            python3 - "$file" <<'PY'
-          import os
-          import sys
-
-          path = sys.argv[1]
-          # Redact every credential this job puts in the benchmark environment.
-          # Skip empties: an empty needle inserts the marker between every byte.
-          keys = [
-              value
-              for name in ("API_KEY", "OPIK_API_KEY")
-              for value in (os.environ.get(name, ""),)
-              if value
-          ]
-          with open(path, "rb") as handle:
-              data = handle.read()
-          replaced = data
-          for key in keys:
-              replaced = replaced.replace(key.encode(), b"***")
-          if replaced != data:
-              with open(path, "wb") as handle:
-                  handle.write(replaced)
-          PY
-          done < <(find "$staged" -type f -print0)
-          if grep -rqF -- "$API_KEY" "$staged"; then
-            echo "::error::API key still present in staged artifacts after redaction" >&2
-            exit 1
-          fi
-          if [[ -n "${OPIK_API_KEY:-}" ]] && grep -rqF -- "$OPIK_API_KEY" "$staged"; then
-            echo "::error::Opik key still present in staged artifacts after redaction" >&2
-            exit 1
-          fi
+          python3 .github/scripts/redact_harbor_artifacts.py "$staged"
           printf 'staged=%s\n' "$staged" >> "$GITHUB_ENV"
 
       - name: Upload run artifacts
