@@ -52,7 +52,10 @@ class RunfieldResolveToolkitsTest(unittest.TestCase):
             "next_offset": 0,
         }
         opener = Mock()
-        opener.open.return_value = io.BytesIO(json.dumps(payload).encode())
+        opener.open.side_effect = [
+            io.BytesIO(json.dumps(["tools"]).encode()),
+            io.BytesIO(json.dumps(payload).encode()),
+        ]
         result = resolver.resolve_toolkits(
             endpoint="http://10.254.73.22:8080",
             username="fake-user",
@@ -63,6 +66,8 @@ class RunfieldResolveToolkitsTest(unittest.TestCase):
             opener=opener,
         )
         self.assertEqual(result, [matching])
+        self.assertIn("/api/projects?kind=toolkit", opener.open.call_args_list[0].args[0].full_url)
+        self.assertIn("/api/artifacts?", opener.open.call_args_list[1].args[0].full_url)
 
     def test_reports_available_toolkits_when_no_match(self):
         payload = {
@@ -79,6 +84,7 @@ class RunfieldResolveToolkitsTest(unittest.TestCase):
         }
         opener = Mock()
         opener.open.side_effect = [
+            io.BytesIO(json.dumps(["tools"]).encode()),
             io.BytesIO(json.dumps({"items": [], "next_offset": 0}).encode()),
             io.BytesIO(json.dumps(payload).encode()),
         ]
