@@ -185,6 +185,11 @@ def environment_args(plan: BackendPlan, config: Mapping[str, str], harbor_dir: P
             args += ["--ek", f"{key}={config.get(name, '')}"]
     elif caps.host_docker:
         args += ["--extra-docker-compose", str(harbor_dir / "overlays/unprivileged-task.yaml")]
+    workers = config.get("HARBOR_VERIFIER_XDIST_WORKERS")
+    if workers:
+        if not re.fullmatch(r"[1-9][0-9]*", workers):
+            raise LaunchError("HARBOR_VERIFIER_XDIST_WORKERS must be a positive integer")
+        args += ["--ve", f"PYTEST_XDIST_AUTO_NUM_WORKERS={workers}"]
     return args
 
 

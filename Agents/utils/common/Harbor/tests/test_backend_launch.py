@@ -94,6 +94,23 @@ class BackendLaunchTests(unittest.TestCase):
         self.assertIn("--extra-docker-compose", arguments)
         self.assertFalse((self.root / "injected").exists())
 
+    def test_xdist_worker_count_applies_only_to_verifier(self):
+        config = {"HARBOR_ENVIRONMENT_TYPE": "runfield"}
+        default = self.run_helper("args", **config)
+        override = self.run_helper("args", **config, HARBOR_VERIFIER_XDIST_WORKERS="2")
+        self.assertEqual(default.returncode, 0, default.stderr)
+        self.assertEqual(override.returncode, 0, override.stderr)
+        self.assertEqual(
+            self.evaluate(override.stdout, "cmd"),
+            self.evaluate(default.stdout, "cmd") + ["--ve", "PYTEST_XDIST_AUTO_NUM_WORKERS=2"],
+        )
+
+    def test_xdist_worker_count_rejects_invalid_values(self):
+        result = self.run_helper("args", HARBOR_VERIFIER_XDIST_WORKERS="auto")
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stdout, "")
+        self.assertIn("HARBOR_VERIFIER_XDIST_WORKERS must be a positive integer", result.stderr)
+
     def test_existing_bundle_versions_precede_task_and_build_inputs(self):
         for version, main_key, ref_key in (
             (1, "main_service", "sandbox_ref"), (2, "main", "digest_ref"),
