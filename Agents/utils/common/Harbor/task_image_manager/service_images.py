@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import shutil
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.error import HTTPError
@@ -28,6 +29,7 @@ from .image_build_state import (
 from .oci import (
     DOCKER_MANIFEST,
     digest_bytes,
+    normalize_oci_image_config,
 )
 from .registry import (
     RegistryClient,
@@ -174,6 +176,15 @@ def prepare_service_image(
                 )
                 expected_tag = target.tag(service.name, identity)
                 if existing["tag"] != expected_tag:
+                    existing = (
+                        registry.latest_image(
+                            service.name,
+                            single_service=len(bundle.services) == 1,
+                            preferred_tag=expected_tag,
+                        )
+                        or existing
+                    )
+                if existing["tag"] != expected_tag:
                     raise RuntimeError(
                         f"task image hash validation failed for task={bundle.task_identity} "
                         f"service={service.name}: selected {existing['tag_ref']}, "
@@ -197,6 +208,7 @@ def prepare_service_image(
                 if service.build is not None
                 else {}
             )
+            config_resolved = registry.registry_type != "runfield" or shutil.which("skopeo") is not None
             return {
                 **existing,
                 "source": "registry",
@@ -204,9 +216,17 @@ def prepare_service_image(
                 "input_hash": None,
                 "platform": args.platform,
                 "build_arg_names": sorted(declared_args),
-                "config": publisher.inspect_config(existing["digest_ref"]),
-                "config_resolved": True,
+                "config": (
+                    publisher.inspect_config(existing["digest_ref"])
+                    if config_resolved else normalize_oci_image_config({})
+                ),
+                "config_resolved": config_resolved,
             }
+        if getattr(args, "require_prebuilt", False):
+            raise RuntimeError(
+                "required prebuilt task image is missing from "
+                f"{target.repository!r}; run the task image sync workflow"
+            )
         # An empty task repository requires the original build/push flow.
         publisher.username, publisher.password = registry_credentials(
             args.docker_config, args.registry
