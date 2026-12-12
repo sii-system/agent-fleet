@@ -138,9 +138,7 @@ if harbor_publishes_job_dir; then
       python3 "$SCRIPT_DIR/scripts/auto_summary.py" --run-dir "$OUTPUT_PATH" --defer-analyzer \
         || echo "[WARN] failed to write automatic benchmark summary" >&2
     fi
-    if harbor_is_fixer_verification_main; then
-      cleanup_verifier_uv_bin_dir
-    fi
+    cleanup_verifier_uv_bin_dir
   }
   trap record_harbor_benchmark_exit EXIT
 fi
@@ -859,6 +857,53 @@ run_oracle_task() {
   echo "[INFO] results: $out_dir"
 }
 
+append_task_and_retry_args() {
+  local task_name exception_name
+  local -a include_arr retry_include_arr retry_exclude_arr
+  if [[ -n "$HARBOR_LIMIT" ]]; then
+    cmd+=( -l "$HARBOR_LIMIT" )
+  fi
+
+  if [[ -n "$HARBOR_INCLUDE_TASKS" ]]; then
+    IFS=',' read -r -a include_arr <<< "$HARBOR_INCLUDE_TASKS"
+    for task_name in "${include_arr[@]}"; do
+      task_name="${task_name#"${task_name%%[![:space:]]*}"}"
+      task_name="${task_name%"${task_name##*[![:space:]]}"}"
+      if [[ -n "$task_name" ]]; then
+        cmd+=( -i "$(harbor_registry_task_name "$task_name")" )
+      fi
+    done
+  fi
+
+  if [[ -n "$HARBOR_RETRY_INCLUDE_EXCEPTIONS" ]]; then
+    IFS=',' read -r -a retry_include_arr <<< "$HARBOR_RETRY_INCLUDE_EXCEPTIONS"
+    for exception_name in "${retry_include_arr[@]}"; do
+      exception_name="${exception_name#"${exception_name%%[![:space:]]*}"}"
+      exception_name="${exception_name%"${exception_name##*[![:space:]]}"}"
+      if [[ -n "$exception_name" ]]; then
+        cmd+=( --retry-include "$exception_name" )
+      fi
+    done
+  fi
+
+  if [[ -n "$HARBOR_RETRY_EXCLUDE_EXCEPTIONS" ]]; then
+    IFS=',' read -r -a retry_exclude_arr <<< "$HARBOR_RETRY_EXCLUDE_EXCEPTIONS"
+    for exception_name in "${retry_exclude_arr[@]}"; do
+      exception_name="${exception_name#"${exception_name%%[![:space:]]*}"}"
+      exception_name="${exception_name%"${exception_name##*[![:space:]]}"}"
+      if [[ -n "$exception_name" ]]; then
+        cmd+=( --retry-exclude "$exception_name" )
+      fi
+    done
+  fi
+
+  if [[ "${HARBOR_FORCE_BUILD:-0}" == "1" || "${HARBOR_FORCE_BUILD:-0}" == "true" ]]; then
+    # Some datasets publish prebuilt task images, but registry mirrors can return
+    # 429/not-found. Force-build bypasses those prebuilt pulls when needed.
+    cmd+=( --force-build )
+  fi
+}
+
 run_harbor() {
   local effective_jobs_root="$JOBS_ROOT"
   harbor_apply_effective_wheel_source
@@ -1209,48 +1254,7 @@ run_harbor() {
     cmd+=( -m "$HARBOR_MODEL" )
   fi
 
-  if [[ -n "$HARBOR_LIMIT" ]]; then
-    cmd+=( -l "$HARBOR_LIMIT" )
-  fi
-
-  if [[ -n "$HARBOR_INCLUDE_TASKS" ]]; then
-    IFS=',' read -r -a include_arr <<< "$HARBOR_INCLUDE_TASKS"
-    for task_name in "${include_arr[@]}"; do
-      task_name="${task_name#"${task_name%%[![:space:]]*}"}"
-      task_name="${task_name%"${task_name##*[![:space:]]}"}"
-      if [[ -n "$task_name" ]]; then
-        cmd+=( -i "$(harbor_registry_task_name "$task_name")" )
-      fi
-    done
-  fi
-
-  if [[ -n "$HARBOR_RETRY_INCLUDE_EXCEPTIONS" ]]; then
-    IFS=',' read -r -a retry_include_arr <<< "$HARBOR_RETRY_INCLUDE_EXCEPTIONS"
-    for exception_name in "${retry_include_arr[@]}"; do
-      exception_name="${exception_name#"${exception_name%%[![:space:]]*}"}"
-      exception_name="${exception_name%"${exception_name##*[![:space:]]}"}"
-      if [[ -n "$exception_name" ]]; then
-        cmd+=( --retry-include "$exception_name" )
-      fi
-    done
-  fi
-
-  if [[ -n "$HARBOR_RETRY_EXCLUDE_EXCEPTIONS" ]]; then
-    IFS=',' read -r -a retry_exclude_arr <<< "$HARBOR_RETRY_EXCLUDE_EXCEPTIONS"
-    for exception_name in "${retry_exclude_arr[@]}"; do
-      exception_name="${exception_name#"${exception_name%%[![:space:]]*}"}"
-      exception_name="${exception_name%"${exception_name##*[![:space:]]}"}"
-      if [[ -n "$exception_name" ]]; then
-        cmd+=( --retry-exclude "$exception_name" )
-      fi
-    done
-  fi
-
-  if [[ "${HARBOR_FORCE_BUILD:-0}" == "1" || "${HARBOR_FORCE_BUILD:-0}" == "true" ]]; then
-    # Some datasets publish prebuilt task images, but registry mirrors can return
-    # 429/not-found. Force-build bypasses those prebuilt pulls when needed.
-    cmd+=( --force-build )
-  fi
+  append_task_and_retry_args
 
   if harbor_trace_to_opik_enabled; then
     echo "[INFO] running Harbor with real-time Opik tracking"
@@ -1434,7 +1438,6 @@ run_opencode_task() {
     else
       cmd+=( --path "$DATASET_PATH" )
     fi
-    prepare_opensandbox_image_ref "$out_dir/opensandbox-bundle.json" || return 1
     append_environment_backend_args
 
     if [[ -n "${HARBOR_AGENT_TIMEOUT_MULTIPLIER:-}" ]]; then
@@ -1492,18 +1495,7 @@ run_opencode_task() {
 
     append_package_environment_args
 
-    if [[ -n "$HARBOR_INCLUDE_TASKS" ]]; then
-      IFS=',' read -r -a include_arr <<< "$HARBOR_INCLUDE_TASKS"
-      for task_name in "${include_arr[@]}"; do
-        task_name="${task_name#"${task_name%%[![:space:]]*}"}"
-        task_name="${task_name%"${task_name##*[![:space:]]}"}"
-        if [[ -n "$task_name" ]]; then
-          # Harbor selects tasks in the outer CLI. Passing HARBOR_INCLUDE_TASKS only as
-          # agent env is too late and makes one worker run many tasks.
-          cmd+=( -i "$(harbor_registry_task_name "$task_name")" )
-        fi
-      done
-    fi
+    append_task_and_retry_args
 
     if [[ "$HARBOR_DEBUG" == "1" ]]; then
       cmd+=( --debug )
@@ -1527,6 +1519,8 @@ run_opencode_task() {
   echo "[INFO] opencode version: $OPENCODE_VERSION"
 
   export PYTHONPATH="$SCRIPT_DIR${PYTHONPATH:+:$PYTHONPATH}"
+
+  prepare_opensandbox_image_ref "$out_dir/opensandbox-bundle.json" || return 1
 
   local overall_rc=0
   local attempt trial_id rc
