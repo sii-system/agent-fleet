@@ -41,6 +41,15 @@ class SessionLifecycleTest(unittest.TestCase):
         listener._ensure_submission_zellij("job", "seta", self.queue, "model", "job")
         listener.JOB_ZELLIJ_LAST_ACTIVITY[self.session] = 0
 
+    def trial_handler(self, request):
+        body = json.dumps(request).encode()
+        handler = object.__new__(listener.Handler)
+        handler.path = "/run_trial"
+        handler.headers = {"Content-Length": str(len(body))}
+        handler.rfile = io.BytesIO(body)
+        handler._send_json = mock.Mock()
+        return handler
+
     def test_parallel_cached_probes_pin_session_until_queue_publication(self) -> None:
         probes = threading.Barrier(2, timeout=5)
         both_ready = threading.Barrier(3, timeout=5)
@@ -59,9 +68,10 @@ class SessionLifecycleTest(unittest.TestCase):
 
         self.enterContext(mock.patch.object(listener, "_zellij_session_exists", probe))
         self.enterContext(mock.patch.object(listener, "_ensure_submission_zellij", pause_before_publish))
+        self.enterContext(mock.patch.object(listener, "_wait_result", return_value={"ok": True}))
         with ThreadPoolExecutor(max_workers=3) as pool:
             admissions = [
-                pool.submit(listener._enqueue_request, dict(self.request, request_id=str(i)))
+                pool.submit(self.trial_handler(dict(self.request, request_id=str(i))).do_POST)
                 for i in range(2)
             ]
             try:
@@ -78,12 +88,7 @@ class SessionLifecycleTest(unittest.TestCase):
         self.helper.assert_called_once()
 
     def test_sweep_after_worker_finishes_waits_for_listener_to_return_result(self) -> None:
-        body = json.dumps(self.request).encode()
-        handler = object.__new__(listener.Handler)
-        handler.path = "/run_trial"
-        handler.headers = {"Content-Length": str(len(body))}
-        handler.rfile = io.BytesIO(body)
-        handler._send_json = mock.Mock()
+        handler = self.trial_handler(self.request)
         sweep_results = []
 
         def wait_for_result(path, timeout):
@@ -105,11 +110,11 @@ class SessionLifecycleTest(unittest.TestCase):
         self.assertEqual(listener._evict_idle_submission_sessions(time.monotonic() + 65, 60), [self.session])
 
     def test_failed_admission_releases_reservation(self) -> None:
-        with (
-            mock.patch.object(listener, "_zellij_session_exists", side_effect=OSError("probe failed")),
-            self.assertRaisesRegex(OSError, "probe failed"),
-        ):
-            listener._enqueue_request(self.request)
+        handler = self.trial_handler(self.request)
+        with mock.patch.object(listener, "_zellij_session_exists", side_effect=OSError("probe failed")):
+            handler.do_POST()
+        self.assertEqual(handler._send_json.call_args.args[0], 500)
+        self.assertFalse(listener.JOB_ZELLIJ_ADMISSIONS)
         self.assertEqual(listener._evict_idle_submission_sessions(time.monotonic() + 10, 1), [self.session])
 
     def test_reaper_skips_inflight_and_retries_failed_teardown(self) -> None:

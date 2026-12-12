@@ -17,7 +17,7 @@ import subprocess
 import threading
 import time
 from collections.abc import Iterator
-from contextlib import ExitStack, contextmanager
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from hashlib import sha256
 from http import HTTPStatus
@@ -637,15 +637,7 @@ def _reserve_submission_session(request: dict[str, Any]) -> Iterator[None]:
                 del JOB_ZELLIJ_ADMISSIONS[key]
 
 
-def _enqueue_request(request: dict[str, Any], *, scope: ExitStack | None = None) -> tuple[str, Path]:
-    # Standalone callers release at publication. HTTP callers keep the reservation
-    # through the last result poll, even after the worker removes its active file.
-    with ExitStack() as local_scope:
-        (scope or local_scope).enter_context(_reserve_submission_session(request))
-        return _enqueue_reserved_request(request)
-
-
-def _enqueue_reserved_request(request: dict[str, Any]) -> tuple[str, Path]:
+def _enqueue_request(request: dict[str, Any]) -> tuple[str, Path]:
     _reject_e2b_credentials(request)
     _reject_model_credentials(request)
     request_id = _validated_request_id(request.get("request_id"))
@@ -872,35 +864,35 @@ class Handler(BaseHTTPRequestHandler):
                 request_id=request_id,
             )
             return
-        with ExitStack() as scope:
-            try:
-                request_id, result_path = _enqueue_request(request, scope=scope)
+        try:
+            with _reserve_submission_session(request):
+                request_id, result_path = _enqueue_request(request)
                 result = _wait_result(result_path, wait_timeout)
-                _append_trace({
-                    "event": "returned",
-                    "timestamp": _now(),
-                    "request_id": request_id,
-                    "task_id": result.get("task_id"),
-                    "status": "completed" if result.get("ok") else "failed",
-                    "duration_sec": round(time.monotonic() - started, 3),
-                })
-                self._send_json(HTTPStatus.OK, result)
-            except ValueError as exc:
-                self._send_failure(
-                    HTTPStatus.BAD_REQUEST,
-                    exc,
-                    started=started,
-                    request=request,
-                    request_id=request_id,
-                )
-            except Exception as exc:  # noqa: BLE001 - HTTP boundary returns structured failures
-                self._send_failure(
-                    HTTPStatus.INTERNAL_SERVER_ERROR,
-                    exc,
-                    started=started,
-                    request=request,
-                    request_id=request_id,
-                )
+            _append_trace({
+                "event": "returned",
+                "timestamp": _now(),
+                "request_id": request_id,
+                "task_id": result.get("task_id"),
+                "status": "completed" if result.get("ok") else "failed",
+                "duration_sec": round(time.monotonic() - started, 3),
+            })
+            self._send_json(HTTPStatus.OK, result)
+        except ValueError as exc:
+            self._send_failure(
+                HTTPStatus.BAD_REQUEST,
+                exc,
+                started=started,
+                request=request,
+                request_id=request_id,
+            )
+        except Exception as exc:  # noqa: BLE001 - HTTP boundary returns structured failures
+            self._send_failure(
+                HTTPStatus.INTERNAL_SERVER_ERROR,
+                exc,
+                started=started,
+                request=request,
+                request_id=request_id,
+            )
 
 
 def main() -> int:
