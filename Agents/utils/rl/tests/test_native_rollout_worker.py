@@ -228,6 +228,59 @@ class NativeRolloutTest(unittest.TestCase):
             with self.subTest(missing_result=missing_result), tempfile.TemporaryDirectory() as directory:
                 asyncio.run(exercise(Path(directory), missing_result))
 
+    def test_fifo_skips_requests_cancelled_during_sort_and_claim(self):
+        from types import SimpleNamespace
+
+        from rollout_remote_harbor import _wait_result
+
+        async def exercise(root):
+            pending = root / "pending"
+            pending.mkdir()
+            for identity in ("a", "b", "c"):
+                (pending / f"{identity}.json").write_text(json.dumps(self.request(identity)))
+            original_stat, original_rename = Path.stat, Path.rename
+
+            def cancel_during_stat(path, *args, **kwargs):
+                if path == pending / "a.json":
+                    with self.assertRaises(TimeoutError):
+                        _wait_result(root / "results/a.json", timeout=0)
+                return original_stat(path, *args, **kwargs)
+
+            def cancel_during_rename(path, target):
+                if path == pending / "b.json":
+                    with self.assertRaises(TimeoutError):
+                        _wait_result(root / "results/b.json", timeout=0)
+                return original_rename(path, target)
+
+            async def submit(config):
+                trial = config.trials_dir / config.trial_name
+                trial.mkdir()
+                (trial / "result.json").write_text("{}")
+                return SimpleNamespace(exception_info=None, verifier_result=None)
+
+            with (
+                patch.object(Path, "stat", cancel_during_stat),
+                patch.object(Path, "rename", cancel_during_rename),
+                patch("native_rollout_worker.RolloutTrialQueue") as queue,
+            ):
+                queue.return_value.submit = submit
+                worker = asyncio.create_task(serve(self.template, root, root / "trials", 1))
+                try:
+                    for _ in range(100):
+                        if worker.done():
+                            worker.result()
+                        if not list(pending.glob("*.json")) and (root / "results/c.json").exists():
+                            break
+                        await asyncio.sleep(0.02)
+                    self.assertEqual(list((root / "results").glob("*.json")), [root / "results/c.json"])
+                    self.assertTrue(json.loads((root / "results/c.json").read_text())["ok"])
+                finally:
+                    worker.cancel()
+                    await asyncio.gather(worker, return_exceptions=True)
+
+        with tempfile.TemporaryDirectory() as directory:
+            asyncio.run(exercise(Path(directory)))
+
     def test_queue_preserves_result_contract_and_bounds_admission(self):
         async def exercise(root):
             from types import SimpleNamespace

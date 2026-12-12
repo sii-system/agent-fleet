@@ -253,7 +253,11 @@ normal benchmark workers, so task panes keep the regular agent/tool logs.
 Each `/run_trial` request must include a top-level `ray_submission_id`. The
 service uses it to create/reuse one
 `harbor-rollout-<agent>-<dataset>-<ray_submission_id>` zellij session; requests
-without it are rejected instead of being queued without workers.
+without it are rejected instead of being queued without workers. A supplied
+`request_id` must be unique within the submission while a pending request,
+active request, or result exists. The listener rejects duplicates with HTTP 400.
+`request_timeout` (or its fallback `timeout`) must be a finite positive number
+of seconds. A timeout cancels only unclaimed work. Active trials run to completion.
 
 For Docker usage, publish the listener port and run the same command inside the
 container. Build the runner directly from this repository first:

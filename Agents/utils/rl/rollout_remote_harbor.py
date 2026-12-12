@@ -9,7 +9,9 @@ hooks, and timeout finalization behavior as normal benchmark runs.
 
 from __future__ import annotations
 
+import fcntl
 import json
+import math
 import os
 import re
 import signal
@@ -424,11 +426,10 @@ def _dataset_root(dataset_name: str | None = None, dataset_root: str | None = No
     if root is None:
         raise ValueError(f"unknown dataset_name={dataset_name!r}; known={sorted(roots)}")
     if dataset_root:
-        requested_root = os.path.normpath(str(dataset_root).strip())
-        matched_root = next((configured_root for configured_root in roots.values() if requested_root == str(configured_root)), None)
-        if matched_root is None:
+        requested_root = Path(str(dataset_root).strip()).resolve()
+        if requested_root not in roots.values():
             raise ValueError("dataset_root must match a configured dataset root")
-        if matched_root != root:
+        if requested_root != root:
             raise ValueError("dataset_root does not match dataset_name")
     if not root.is_dir():
         raise FileNotFoundError(f"dataset root does not exist: {root}")
@@ -535,6 +536,15 @@ def _enqueue_request(request: dict[str, Any]) -> tuple[str, Path]:
     pending_dir = queue_dir / "pending"
     results_dir = queue_dir / "results"
     active_dir = queue_dir / "active"
+    filename = f"{request_file_id}.json"
+
+    def reject_duplicate() -> None:
+        # Follow worker transitions in order so a claim or completion cannot hide the request.
+        if any((directory / filename).exists() for directory in (pending_dir, active_dir, results_dir)):
+            raise ValueError(f"duplicate request_id: {request_id}")
+
+    api_base = _extract_api_base(request)
+    reject_duplicate()
     zellij_session = _ensure_submission_zellij(
         ray_submission_id,
         dataset_name,
@@ -555,7 +565,7 @@ def _enqueue_request(request: dict[str, Any]) -> tuple[str, Path]:
         "dataset_root": str(dataset_root),
         "model_name": model_name,
         "opik_project_name": opik_project_name,
-        "api_base": _extract_api_base(request),
+        "api_base": api_base,
         "api_key_mode": DEFAULT_API_KEY_MODE,
         "environment_type": environment_type,
         "queue_dir": str(queue_dir),
@@ -566,10 +576,16 @@ def _enqueue_request(request: dict[str, Any]) -> tuple[str, Path]:
     pending_dir.mkdir(parents=True, exist_ok=True)
     results_dir.mkdir(parents=True, exist_ok=True)
     active_dir.mkdir(parents=True, exist_ok=True)
-    tmp_path = pending_dir / f"{request_file_id}.json.tmp"
-    final_path = pending_dir / f"{request_file_id}.json"
-    tmp_path.write_text(json.dumps(payload, ensure_ascii=True, indent=2, sort_keys=True), encoding="utf-8")
-    tmp_path.replace(final_path)
+    tmp_path = pending_dir / f".{filename}.{uuid4().hex}.tmp"
+    try:
+        tmp_path.write_text(json.dumps(payload, ensure_ascii=True, indent=2, sort_keys=True), encoding="utf-8")
+        # Serialize only the final check and publication across listeners sharing the queue.
+        with (queue_dir / ".admission.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            reject_duplicate()
+            tmp_path.replace(pending_dir / filename)
+    finally:
+        tmp_path.unlink(missing_ok=True)
     _append_trace({
         "event": "queued",
         "timestamp": _now(),
@@ -586,15 +602,28 @@ def _enqueue_request(request: dict[str, Any]) -> tuple[str, Path]:
         "queue_dir": str(queue_dir),
         "zellij_session": zellij_session,
     })
-    return request_id, results_dir / f"{request_file_id}.json"
+    return request_id, results_dir / filename
 
 
 def _wait_result(result_path: Path, timeout: float) -> dict[str, Any]:
     deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
+    while True:
         if result_path.exists():
             return json.loads(result_path.read_text(encoding="utf-8"))
-        time.sleep(0.5)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        time.sleep(min(0.5, remaining))
+
+    # Only one of pending.unlink() and the worker's rename to active can succeed.
+    pending = result_path.parent.parent / "pending" / result_path.name
+    try:
+        pending.unlink()
+    except FileNotFoundError:
+        if result_path.exists():
+            return json.loads(result_path.read_text(encoding="utf-8"))
+    else:
+        raise TimeoutError(f"timed out waiting for rollout worker result (cancelled pending request): {result_path}")
     raise TimeoutError(f"timed out waiting for rollout worker result: {result_path}")
 
 
@@ -701,8 +730,11 @@ class Handler(BaseHTTPRequestHandler):
         request_id = ""
         try:
             request = self._read_json()
-            wait_timeout = float(request.get("request_timeout") or request.get("timeout") or DEFAULT_TIMEOUT)
-        except (TypeError, ValueError) as exc:
+            raw_timeout = request.get("request_timeout", request.get("timeout", DEFAULT_TIMEOUT))
+            wait_timeout = float(raw_timeout)
+            if isinstance(raw_timeout, bool) or not math.isfinite(wait_timeout) or wait_timeout <= 0:
+                raise ValueError("request_timeout must be a finite positive number")
+        except (TypeError, ValueError, OverflowError) as exc:
             self._send_failure(
                 HTTPStatus.BAD_REQUEST,
                 exc,
