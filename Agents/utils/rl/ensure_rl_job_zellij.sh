@@ -85,13 +85,21 @@ session_ready() {
     "$RL_SCRIPT_DIR/gen_rl_rollout_zellij_layout.sh" "$layout_file" >/dev/null
 
   # If a previous cleanup removed the runtime layout but zellij still lists the
-  # session, recreate it instead of returning an empty shell.
-  zellij kill-session "$session_name" >/dev/null 2>&1 || true
-  zellij delete-session "$session_name" >/dev/null 2>&1 || true
+  # session, recreate it instead of returning an empty shell. Bound teardown so
+  # a stuck kill cannot exhaust RL_JOB_ZELLIJ_START_TIMEOUT before the ready loop.
+  if command -v timeout >/dev/null 2>&1; then
+    timeout 10 zellij kill-session "$session_name" >/dev/null 2>&1 || true
+    timeout 10 zellij delete-session "$session_name" >/dev/null 2>&1 || true
+  else
+    zellij kill-session "$session_name" >/dev/null 2>&1 || true
+    zellij delete-session "$session_name" >/dev/null 2>&1 || true
+  fi
   zellij_cmd="$(printf 'stty rows 54 cols 172; exec zellij --session %q --new-session-with-layout %q' "$session_name" "$layout_file")"
   # Worker and monitor logs are already persisted. Do not duplicate every
   # terminal repaint into an unbounded zellij typescript file.
-  nohup setsid env -u ZELLIJ_SESSION_NAME TERM=xterm-256color \
+  # A detached listener inherits ignored HUP from nohup. Workers must exit
+  # when their pane closes so they cannot claim requests after session cleanup.
+  setsid env --default-signal=HUP -u ZELLIJ_SESSION_NAME TERM=xterm-256color \
     RL_ZELLIJ_ROLE=job \
     RL_ZELLIJ_SUBMISSION_ID="$ray_submission_id" \
     RL_QUEUE_DIR="$job_queue_dir" \
@@ -99,7 +107,7 @@ session_ready() {
     RUNTIME_DIR="$job_runtime_dir" \
     LAYOUT_FILE="$layout_file" \
     JOBS_ROOT="${OUTPUT_PATH}/jobs/${agent_slug}/${submission_slug}" \
-    script -q -c "$zellij_cmd" /dev/null >/dev/null 2>&1 9>&- &
+    script -q -c "$zellij_cmd" /dev/null </dev/null >/dev/null 2>&1 9>&- &
 
   # zellij can take tens of seconds to become visible under Docker-in-Docker
   # load.  Do not report failure while the detached session is still starting.

@@ -89,13 +89,33 @@ harbor_report_foreground_result() {
 }
 
 harbor_stop_rollout_zellij_sessions() {
-  local session
+  local session digest
+  local hr_re='^hr-([0-9a-f]{32})$'
+  [[ -n "${RL_JOB_RUNTIME_ROOT:-}" ]] || return 0
+
+  # Kill every other owned session before the current ZELLIJ_SESSION_NAME so
+  # running RESET_RUN=1 from inside an active rollout session does not abort
+  # teardown of sibling sessions via SIGHUP.
+  local defer_current=""
   while IFS= read -r session; do
-    if [[ "$session" == harbor-rollout-* || "$session" =~ ^hr-[0-9a-f]{32}$ ]]; then
-      zellij kill-session "$session" >/dev/null 2>&1 || true
-      zellij delete-session "$session" >/dev/null 2>&1 || true
+    [[ -n "$session" ]] || continue
+    if [[ "$session" =~ $hr_re ]]; then
+      digest="${BASH_REMATCH[1]}"
+      [[ -d "$RL_JOB_RUNTIME_ROOT/session-$digest" || -f "$RL_JOB_RUNTIME_ROOT/session-$digest.lock" ]] || continue
+    elif [[ "$session" != harbor-rollout-* || "$session" != "${RL_ZELLIJ_SESSION_NAME:-}" ]]; then
+      # ZELLIJ_SESSION_NAME can be inherited from a different listener's pane.
+      continue
     fi
+    if [[ "$session" == "${ZELLIJ_SESSION_NAME:-}" ]]; then
+      defer_current="$session"
+      continue
+    fi
+    zellij delete-session --force "$session" >/dev/null 2>&1 || true
   done < <(zellij list-sessions --short 2>/dev/null || true)
+
+  if [[ -n "$defer_current" ]]; then
+    zellij delete-session --force "$defer_current" >/dev/null 2>&1 || true
+  fi
 }
 
 ensure_zellij_web_sharing_config() {
