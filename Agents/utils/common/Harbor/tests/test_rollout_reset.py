@@ -36,7 +36,7 @@ class RolloutResetZellijScopingTest(unittest.TestCase):
             f"    cat <<'EOF'\n{sessions_list}\nEOF\n"
             "    ;;\n"
             "  kill-session|delete-session)\n"
-            f'    printf "%s %s\\n" "$1" "${{2:-}}" >> "{log_path}"\n'
+            f'    printf "%s\\n" "$*" >> "{log_path}"\n'
             "    ;;\n"
             "esac\n"
         )
@@ -125,4 +125,4 @@ class RolloutResetZellijScopingTest(unittest.TestCase):
 
     @staticmethod
     def _calls(sessions: list[str]) -> list[str]:
-        return [f"{action} {session}" for session in sessions for action in ("kill-session", "delete-session")]
+        return [f"delete-session --force {session}" for session in sessions]

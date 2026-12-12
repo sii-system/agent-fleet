@@ -418,7 +418,7 @@ class RolloutRequestContextTest(unittest.TestCase):
         )
 
         self.assertEqual(session, expected_session)
-        exists.assert_called_once_with(expected_session)
+        exists.assert_called_with(expected_session)
         clear.assert_called_once_with(expected_session, expected_session)
         helper.assert_called_once()
 

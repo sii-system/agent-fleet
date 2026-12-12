@@ -476,19 +476,19 @@ def _ensure_submission_zellij(
 
     lock = _job_lock(session_key)
     ready_session = _cached_job_session(session_key)
-    if ready_session:
-        if _zellij_session_exists(ready_session):
-            return ready_session
-        _clear_cached_job_session(session_key, ready_session)
-    with lock:
-        ready_session = _cached_job_session(session_key)
-        if not ready_session:
-            return start_session()
+    if not ready_session:
+        with lock:
+            ready_session = _cached_job_session(session_key)
+            if not ready_session:
+                return start_session()
 
-    # Even waiters on the first startup can revalidate concurrently.
+    # Revalidate concurrently, even for waiters on the first startup.
     if _zellij_session_exists(ready_session):
         return ready_session
     with lock:
+        # Another waiter may have restored the same deterministic session name.
+        if _zellij_session_exists(ready_session):
+            return ready_session
         _clear_cached_job_session(session_key, ready_session)
         return start_session()
 
@@ -620,7 +620,7 @@ def resolve_task_path(request: dict[str, Any]) -> Path:
 
 
 @contextmanager
-def _reserve_submission_session(request: dict[str, Any]) -> Iterator[None]:
+def _reserve_submission_session(request: dict[str, Any]) -> Iterator[str]:
     # Count users without holding the job lock during Zellij probes or result waits.
     key = _submission_session_name(
         _first_nonempty(request.get("ray_submission_id")), str(request.get("dataset_name") or DEFAULT_DATASET_NAME),
@@ -628,10 +628,9 @@ def _reserve_submission_session(request: dict[str, Any]) -> Iterator[None]:
     with _job_lock(key):
         JOB_ZELLIJ_ADMISSIONS[key] = JOB_ZELLIJ_ADMISSIONS.get(key, 0) + 1
     try:
-        yield
+        yield key
     finally:
         with _job_lock(key):
-            _touch_submission_session(key)
             JOB_ZELLIJ_ADMISSIONS[key] -= 1
             if not JOB_ZELLIJ_ADMISSIONS[key]:
                 del JOB_ZELLIJ_ADMISSIONS[key]
@@ -865,9 +864,12 @@ class Handler(BaseHTTPRequestHandler):
             )
             return
         try:
-            with _reserve_submission_session(request):
+            with _reserve_submission_session(request) as key:
                 request_id, result_path = _enqueue_request(request)
-                result = _wait_result(result_path, wait_timeout)
+                try:
+                    result = _wait_result(result_path, wait_timeout)
+                finally:
+                    _touch_submission_session(key)
             _append_trace({
                 "event": "returned",
                 "timestamp": _now(),
