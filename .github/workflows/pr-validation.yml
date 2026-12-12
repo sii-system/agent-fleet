@@ -120,6 +120,38 @@ jobs:
           bash Agents/Openclaw/tests/test_start_session_tui.sh
           echo "Running Agents/Openclaw/tests/test_stream_openclaw_session_sh.sh"
           bash Agents/Openclaw/tests/test_stream_openclaw_session_sh.sh
+          echo "Running Agents/utils/common/Harbor/tests/test_gen_zellij_layouts.sh"
+          bash Agents/utils/common/Harbor/tests/test_gen_zellij_layouts.sh
+          echo "Running Agents/utils/common/Harbor/tests/test_harboropik_extra_compose.sh"
+          bash Agents/utils/common/Harbor/tests/test_harboropik_extra_compose.sh
+          echo "Running Agents/utils/common/Harbor/tests/test_harboropik_opensandbox.sh"
+          bash Agents/utils/common/Harbor/tests/test_harboropik_opensandbox.sh
+          echo "Running Agents/utils/common/Harbor/tests/test_harboropik_qz.sh"
+          bash Agents/utils/common/Harbor/tests/test_harboropik_qz.sh
+          echo "Running Agents/utils/common/Harbor/tests/test_host_defaults.sh"
+          bash Agents/utils/common/Harbor/tests/test_host_defaults.sh
+          echo "Running Agents/utils/common/Harbor/tests/test_monitor_summary.sh"
+          bash Agents/utils/common/Harbor/tests/test_monitor_summary.sh
+          echo "Running Agents/utils/common/Harbor/tests/test_opensandbox_s3_auto_fallback.sh"
+          bash Agents/utils/common/Harbor/tests/test_opensandbox_s3_auto_fallback.sh
+          echo "Running Agents/utils/common/Harbor/tests/test_opensandbox_s3_profile.sh"
+          bash Agents/utils/common/Harbor/tests/test_opensandbox_s3_profile.sh
+          echo "Running Agents/utils/common/Harbor/tests/test_setup_runner_env.sh"
+          bash Agents/utils/common/Harbor/tests/test_setup_runner_env.sh
+          echo "Running Agents/utils/common/Harbor/tests/test_start_user_feedback.sh"
+          bash Agents/utils/common/Harbor/tests/test_start_user_feedback.sh
+          echo "Running Agents/utils/common/Harbor/tests/test_verifier_offline_tools.sh"
+          bash Agents/utils/common/Harbor/tests/test_verifier_offline_tools.sh
+          echo "Running Agents/utils/common/Harbor/tests/test_web_mcp_cache.sh"
+          bash Agents/utils/common/Harbor/tests/test_web_mcp_cache.sh
+          echo "Running Agents/utils/common/Harbor/tests/test_worker_timeout_trace_gate.sh"
+          bash Agents/utils/common/Harbor/tests/test_worker_timeout_trace_gate.sh
+          echo "Running Agents/utils/rl/tests/test_rollout_request_verifier_runtime.sh"
+          bash Agents/utils/rl/tests/test_rollout_request_verifier_runtime.sh
+          echo "Running Agents/utils/rl/tests/test_rollout_timeout_trace_gate.sh"
+          bash Agents/utils/rl/tests/test_rollout_timeout_trace_gate.sh
+          echo "Running Agents/utils/rl/tests/test_rollout_worker_idle_wait.sh"
+          bash Agents/utils/rl/tests/test_rollout_worker_idle_wait.sh
 
   waa-client-checks:
     name: WAA and WAA-V2 Harbor integration
