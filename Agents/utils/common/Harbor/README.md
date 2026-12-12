@@ -285,6 +285,21 @@ cd Agents/utils/common/Harbor
 ROLLOUT=1 bash start.sh
 ```
 
+### Rollout session cleanup
+
+The Linux worker launcher uses GNU `env --default-signal=HUP` so closing a
+Zellij pane stops its worker even when the listener runs under `nohup`.
+
+Set `RL_JOB_ZELLIJ_IDLE_TTL_SEC` to a positive number of seconds to retire
+idle sessions automatically. The default `0` disables the periodic sweep.
+The listener checks sessions tracked since startup every 1–60 seconds.
+For a one-time sweep, send `POST /sessions/cleanup` with a JSON body such as
+`{"idle_ttl_sec": 600}` or omit the body to use the configured TTL.
+Cleanup skips admissions and queues with pending or active requests, and
+leaves results on disk. Use separate queue and runtime roots per listener.
+`RESET_RUN=1` clears both directories and stops sessions associated with the
+runtime root and any explicitly configured legacy rollout session.
+
 ## Harbor Monitor
 
 `start.sh` automatically starts one monitor for each Harbor benchmark run,

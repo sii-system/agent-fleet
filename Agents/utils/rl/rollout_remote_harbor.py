@@ -20,10 +20,12 @@ from datetime import datetime, timezone
 from hashlib import sha256
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from math import isfinite
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 from uuid import uuid4
+from weakref import WeakValueDictionary
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 DEFAULT_DATASET_NAME = os.environ.get("RL_DATASET_NAME", "seta")
@@ -48,7 +50,12 @@ ACTIVE_DIR = Path(os.environ.get("RL_ACTIVE_DIR", str(QUEUE_DIR / "active")))
 JOB_QUEUE_ROOT = Path(os.environ.get("RL_JOB_QUEUE_ROOT", str(QUEUE_DIR / "jobs")))
 JOB_RUNTIME_ROOT = Path(os.environ.get("RL_JOB_RUNTIME_ROOT", str(TRACE_LOG.parent / "rl-jobs")))
 ENABLE_DYNAMIC_JOB_ZELLIJ = os.environ.get("RL_DYNAMIC_JOB_ZELLIJ", "1").strip().lower() not in {"0", "false", "no", "off"}
-JOB_ZELLIJ_LOCKS: dict[str, threading.Lock] = {}
+# Allow 30 s for the lock, 20 s for teardown, 90 s for readiness, and 15 s of margin.
+DEFAULT_JOB_ZELLIJ_START_TIMEOUT = 155
+JOB_ZELLIJ_LOCKS: WeakValueDictionary[str, threading.Lock] = WeakValueDictionary()
+JOB_ZELLIJ_ADMISSIONS: dict[str, int] = {}
+JOB_ZELLIJ_LAST_ACTIVITY: dict[str, float] = {}
+JOB_ZELLIJ_QUEUE_DIRS: dict[str, Path] = {}
 JOB_ZELLIJ_READY: dict[str, str] = {}
 JOB_ZELLIJ_LOCKS_GUARD = threading.Lock()
 
@@ -270,6 +277,25 @@ def _job_lock(job_slug: str) -> threading.Lock:
         return lock
 
 
+def _idle_ttl(value: Any) -> float:
+    if isinstance(value, bool):
+        raise TypeError("idle_ttl_sec must be a number")
+    ttl = float(value)
+    if not isfinite(ttl) or ttl < 0:
+        raise ValueError("idle_ttl_sec must be a finite non-negative number")
+    return ttl
+
+
+def _job_zellij_idle_ttl_sec() -> float:
+    return _idle_ttl(os.environ.get("RL_JOB_ZELLIJ_IDLE_TTL_SEC", "").strip() or 0)
+
+
+def _touch_submission_session(session_key: str) -> None:
+    with JOB_ZELLIJ_LOCKS_GUARD:
+        if session_key in JOB_ZELLIJ_READY:
+            JOB_ZELLIJ_LAST_ACTIVITY[session_key] = time.monotonic()
+
+
 def _run_helper(cmd: list[str], *, cwd: str, env: dict[str, str], timeout: float) -> tuple[int, str, str]:
     proc = subprocess.Popen(
         cmd,
@@ -323,6 +349,72 @@ def _clear_cached_job_session(job_slug: str, session_name: str) -> None:
     with JOB_ZELLIJ_LOCKS_GUARD:
         if JOB_ZELLIJ_READY.get(job_slug) == session_name:
             JOB_ZELLIJ_READY.pop(job_slug, None)
+            JOB_ZELLIJ_LAST_ACTIVITY.pop(job_slug, None)
+            JOB_ZELLIJ_QUEUE_DIRS.pop(job_slug, None)
+
+
+def _kill_zellij_session(session_name: str) -> bool:
+    try:
+        result = subprocess.run(
+            ["zellij", "delete-session", "--force", session_name],
+            cwd=str(SCRIPT_DIR), capture_output=True, timeout=10, check=False,
+        )
+        return result.returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def _queue_has_inflight_requests(queue_dir: Path) -> bool:
+    # Workers move requests from pending to active, so inspect pending first.
+    for subdir in ("pending", "active"):
+        try:
+            if any(path.suffix == ".json" for path in (queue_dir / subdir).iterdir()):
+                return True
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return True
+    return False
+
+
+def _evict_idle_submission_sessions(
+    now: float | None = None,
+    idle_ttl_sec: float | None = None,
+) -> list[str]:
+    ttl = _job_zellij_idle_ttl_sec() if idle_ttl_sec is None else float(idle_ttl_sec)
+    if ttl <= 0:
+        return []
+    current_time = time.monotonic() if now is None else float(now)
+
+    with JOB_ZELLIJ_LOCKS_GUARD:
+        candidates = [
+            (key, name, JOB_ZELLIJ_QUEUE_DIRS[key])
+            for key, name in JOB_ZELLIJ_READY.items()
+            if key in JOB_ZELLIJ_QUEUE_DIRS
+            and current_time - JOB_ZELLIJ_LAST_ACTIVITY.get(key, current_time) >= ttl
+        ]
+
+    evicted: list[str] = []
+    for key, name, queue_dir in candidates:
+        with _job_lock(key):
+            with JOB_ZELLIJ_LOCKS_GUARD:
+                if JOB_ZELLIJ_ADMISSIONS.get(key) or JOB_ZELLIJ_READY.get(key) != name:
+                    continue
+                if current_time - JOB_ZELLIJ_LAST_ACTIVITY[key] < ttl:
+                    continue
+            if _queue_has_inflight_requests(queue_dir):
+                _touch_submission_session(key)
+                continue
+            if _kill_zellij_session(name):
+                _clear_cached_job_session(key, name)
+                print(f"Evicted idle rollout zellij session: {name}", flush=True)
+                evicted.append(name)
+    return evicted
+
+
+def _reap_idle_sessions(stop: threading.Event, ttl: float) -> None:
+    while not stop.wait(max(1.0, min(ttl, 60.0))):
+        _evict_idle_submission_sessions(idle_ttl_sec=ttl)
 
 
 def _ensure_submission_zellij(
@@ -339,20 +431,8 @@ def _ensure_submission_zellij(
     submission_slug = _storage_id(ray_submission_id, prefix="submission")
     expected_session = _submission_session_name(ray_submission_id, dataset_name)
     session_key = expected_session
-    ready_session = _cached_job_session(session_key)
-    if ready_session:
-        if _zellij_session_exists(ready_session):
-            return ready_session
-        _clear_cached_job_session(session_key, ready_session)
 
-    lock = _job_lock(session_key)
-    with lock:
-        ready_session = _cached_job_session(session_key)
-        if ready_session:
-            if _zellij_session_exists(ready_session):
-                return ready_session
-            _clear_cached_job_session(session_key, ready_session)
-
+    def start_session() -> str:
         script = SCRIPT_DIR / "ensure_rl_job_zellij.sh"
         if not script.exists():
             raise FileNotFoundError(f"job zellij helper not found: {script}")
@@ -371,7 +451,7 @@ def _ensure_submission_zellij(
             [str(script)],
             cwd=str(SCRIPT_DIR),
             env=env,
-            timeout=float(os.environ.get("RL_JOB_ZELLIJ_START_TIMEOUT", "45")),
+            timeout=float(os.environ.get("RL_JOB_ZELLIJ_START_TIMEOUT", str(DEFAULT_JOB_ZELLIJ_START_TIMEOUT))),
         )
         if returncode != 0:
             raise RuntimeError(
@@ -386,7 +466,27 @@ def _ensure_submission_zellij(
             )
         with JOB_ZELLIJ_LOCKS_GUARD:
             JOB_ZELLIJ_READY[session_key] = session_name
+            JOB_ZELLIJ_QUEUE_DIRS[session_key] = queue_dir
+            JOB_ZELLIJ_LAST_ACTIVITY[session_key] = time.monotonic()
         return session_name
+
+    lock = _job_lock(session_key)
+    ready_session = _cached_job_session(session_key)
+    if ready_session:
+        if _zellij_session_exists(ready_session):
+            return ready_session
+        _clear_cached_job_session(session_key, ready_session)
+    with lock:
+        ready_session = _cached_job_session(session_key)
+        if not ready_session:
+            return start_session()
+
+    # Even waiters on the first startup can revalidate concurrently.
+    if _zellij_session_exists(ready_session):
+        return ready_session
+    with lock:
+        _clear_cached_job_session(session_key, ready_session)
+        return start_session()
 
 
 def _parse_task_ids(value: str | None) -> set[str]:
@@ -515,7 +615,28 @@ def resolve_task_path(request: dict[str, Any]) -> Path:
     raise FileNotFoundError(f"task path does not exist: {dataset_root / task_id}")
 
 
+def _request_session_key(request: dict[str, Any]) -> str:
+    return _submission_session_name(
+        _first_nonempty(request.get("ray_submission_id")), str(request.get("dataset_name") or DEFAULT_DATASET_NAME),
+    )
+
+
 def _enqueue_request(request: dict[str, Any]) -> tuple[str, Path]:
+    # Exclude eviction until publication without serializing cached Zellij probes.
+    key = _request_session_key(request)
+    with _job_lock(key):
+        JOB_ZELLIJ_ADMISSIONS[key] = JOB_ZELLIJ_ADMISSIONS.get(key, 0) + 1
+    try:
+        return _enqueue_reserved_request(request)
+    finally:
+        with _job_lock(key):
+            _touch_submission_session(key)
+            JOB_ZELLIJ_ADMISSIONS[key] -= 1
+            if not JOB_ZELLIJ_ADMISSIONS[key]:
+                del JOB_ZELLIJ_ADMISSIONS[key]
+
+
+def _enqueue_reserved_request(request: dict[str, Any]) -> tuple[str, Path]:
     _reject_e2b_credentials(request)
     _reject_model_credentials(request)
     request_id = _validated_request_id(request.get("request_id"))
@@ -668,6 +789,7 @@ class Handler(BaseHTTPRequestHandler):
                     "api_key_mode": DEFAULT_API_KEY_MODE,
                     "queue_dir": str(QUEUE_DIR),
                     "job_queue_root": str(JOB_QUEUE_ROOT),
+                    "job_zellij_idle_ttl_sec": _job_zellij_idle_ttl_sec(),
                     "dynamic_job_zellij": ENABLE_DYNAMIC_JOB_ZELLIJ,
                     "trace_log": str(TRACE_LOG),
                 })
@@ -692,8 +814,29 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as exc:  # noqa: BLE001 - HTTP boundary returns structured failures
             self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"detail": {"exception_type": type(exc).__name__, "exception_message": str(exc)}})
 
+    def _handle_sessions_cleanup(self, parsed: Any) -> None:
+        try:
+            body = self._read_json()
+            raw = body.get("idle_ttl_sec")
+            if raw is None:
+                raw = parse_qs(parsed.query).get("idle_ttl_sec", [None])[0]
+            ttl = _job_zellij_idle_ttl_sec() if raw is None else _idle_ttl(raw)
+        except (TypeError, ValueError, OverflowError) as exc:
+            self._send_json(HTTPStatus.BAD_REQUEST, {
+                "detail": {"exception_type": type(exc).__name__, "exception_message": str(exc)},
+            })
+            return
+        evicted = _evict_idle_submission_sessions(idle_ttl_sec=ttl)
+        self._send_json(HTTPStatus.OK, {
+            "evicted_sessions": evicted, "evicted_count": len(evicted), "idle_ttl_sec": ttl,
+        })
+
     def do_POST(self) -> None:
-        if urlparse(self.path).path != "/run_trial":
+        parsed = urlparse(self.path)
+        if parsed.path == "/sessions/cleanup":
+            self._handle_sessions_cleanup(parsed)
+            return
+        if parsed.path != "/run_trial":
             self._send_json(HTTPStatus.NOT_FOUND, {"detail": "not found"})
             return
         started = time.monotonic()
@@ -748,6 +891,9 @@ class Handler(BaseHTTPRequestHandler):
                 request=request,
                 request_id=request_id,
             )
+        finally:
+            if request_id:
+                _touch_submission_session(_request_session_key(request))
 
 
 def main() -> int:
@@ -756,7 +902,15 @@ def main() -> int:
     for path in (TRACE_LOG.parent, PENDING_DIR, ACTIVE_DIR, RESULTS_DIR):
         path.mkdir(parents=True, exist_ok=True)
     print(f"RL rollout Harbor service listening on {host}:{port}", flush=True)
-    RolloutHTTPServer((host, port), Handler).serve_forever()
+    ttl = _job_zellij_idle_ttl_sec()
+    with RolloutHTTPServer((host, port), Handler) as server:
+        stop = threading.Event()
+        if ttl > 0:
+            threading.Thread(target=_reap_idle_sessions, args=(stop, ttl), daemon=True).start()
+        try:
+            server.serve_forever()
+        finally:
+            stop.set()
     return 0
 
 
