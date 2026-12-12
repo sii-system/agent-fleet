@@ -29,7 +29,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: harbor-e2e-validation
+  # An offline bare-metal runner must not block remote Runfield trials.
+  group: ${{ (inputs.backend || 'runfield') == 'runfield' && 'harbor-e2e-validation-runfield' || 'harbor-e2e-validation' }}
   cancel-in-progress: false
 
 jobs:
