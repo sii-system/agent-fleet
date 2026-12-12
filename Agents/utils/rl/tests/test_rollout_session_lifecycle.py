@@ -34,7 +34,9 @@ class SessionLifecycleTest(unittest.TestCase):
         self.queue = listener._queue_for_submission("job")
         self.session = listener._submission_session_name("job", "seta")
         self.request = {"task_id": "task", "ray_submission_id": "job"}
-        self.kill = self.enterContext(mock.patch.object(listener, "_kill_zellij_session", return_value=True))
+        self.delete = self.enterContext(mock.patch.object(
+            listener.subprocess, "run", return_value=subprocess.CompletedProcess([], 0),
+        ))
         self.helper = self.enterContext(mock.patch.object(listener, "_run_helper", return_value=(0, "", "")))
         listener._ensure_submission_zellij("job", "seta", self.queue, "model", "job")
         listener.JOB_ZELLIJ_LAST_ACTIVITY[self.session] = 0
@@ -66,7 +68,7 @@ class SessionLifecycleTest(unittest.TestCase):
                 both_ready.wait()
                 sweep = pool.submit(listener._evict_idle_submission_sessions, idle_ttl_sec=1)
                 self.assertEqual(sweep.result(timeout=3), [])
-                self.kill.assert_not_called()
+                self.delete.assert_not_called()
             finally:
                 publish.set()
             for admission in admissions:
@@ -74,6 +76,33 @@ class SessionLifecycleTest(unittest.TestCase):
         self.assertEqual(len(list((self.queue / "pending").glob("*.json"))), 2)
         self.assertFalse(listener.JOB_ZELLIJ_ADMISSIONS)
         self.helper.assert_called_once()
+
+    def test_sweep_after_worker_finishes_waits_for_listener_to_return_result(self) -> None:
+        body = json.dumps(self.request).encode()
+        handler = object.__new__(listener.Handler)
+        handler.path = "/run_trial"
+        handler.headers = {"Content-Length": str(len(body))}
+        handler.rfile = io.BytesIO(body)
+        handler._send_json = mock.Mock()
+        sweep_results = []
+
+        def wait_for_result(path, timeout):
+            pending = self.queue / "pending" / path.name
+            pending.rename(path)
+            listener.JOB_ZELLIJ_LAST_ACTIVITY[self.session] = 0
+            sweep_results.append(listener._evict_idle_submission_sessions(idle_ttl_sec=1))
+            return {"ok": True}
+
+        with (
+            mock.patch.object(listener, "_zellij_session_exists", return_value=True),
+            mock.patch.object(listener, "_wait_result", wait_for_result),
+        ):
+            handler.do_POST()
+        handler._send_json.assert_called_once_with(200, {"ok": True})
+        self.assertEqual(sweep_results, [[]])
+        self.assertFalse(listener.JOB_ZELLIJ_ADMISSIONS)
+        self.assertEqual(listener._evict_idle_submission_sessions(idle_ttl_sec=60), [])
+        self.assertEqual(listener._evict_idle_submission_sessions(time.monotonic() + 65, 60), [self.session])
 
     def test_failed_admission_releases_reservation(self) -> None:
         with (
@@ -86,7 +115,7 @@ class SessionLifecycleTest(unittest.TestCase):
     def test_reaper_skips_inflight_and_retries_failed_teardown(self) -> None:
         self.assertEqual(listener._evict_idle_submission_sessions(), [])
         self.assertEqual(self.helper.call_args.kwargs["timeout"], 155.0)
-        self.assertFalse(self.kill.called)
+        self.assertFalse(self.delete.called)
         for directory in ("pending", "active", "results"):
             (self.queue / directory).mkdir(parents=True)
         path = self.queue / "pending" / "req.json"
@@ -95,10 +124,10 @@ class SessionLifecycleTest(unittest.TestCase):
         for directory in ("pending", "active"):
             path = path.rename(self.queue / directory / path.name)
             self.assertEqual(listener._evict_idle_submission_sessions(now, 1), [])
-            self.kill.assert_not_called()
+            self.delete.assert_not_called()
 
         result = path.rename(self.queue / "results" / path.name)
-        self.kill.side_effect = [False, True]
+        self.delete.side_effect = [subprocess.TimeoutExpired("zellij", 10), subprocess.CompletedProcess([], 0)]
         self.assertEqual(listener._evict_idle_submission_sessions(now, 1), [])
         self.assertIn(self.session, listener.JOB_ZELLIJ_READY)
         self.assertEqual(listener._evict_idle_submission_sessions(now, 1), [self.session])
@@ -107,11 +136,22 @@ class SessionLifecycleTest(unittest.TestCase):
         self.assertFalse(listener.JOB_ZELLIJ_LAST_ACTIVITY)
         self.assertFalse(listener.JOB_ZELLIJ_QUEUE_DIRS)
 
+    def test_only_confirmed_absence_releases_cached_session_after_delete_error(self) -> None:
+        self.delete.side_effect = [
+            subprocess.CompletedProcess([], 2, stderr="permission denied"),
+            subprocess.CompletedProcess([], 2, stderr=f'Session: "{self.session}" not found.\n'),
+        ]
+        self.assertEqual(listener._evict_idle_submission_sessions(idle_ttl_sec=1), [])
+        self.assertIn(self.session, listener.JOB_ZELLIJ_READY)
+        self.assertEqual(listener._evict_idle_submission_sessions(idle_ttl_sec=1), [self.session])
+        self.assertEqual(listener._evict_idle_submission_sessions(idle_ttl_sec=1), [])
+        self.assertFalse(listener.JOB_ZELLIJ_READY)
+
     def test_periodic_sweep_needs_no_incoming_requests(self) -> None:
         stop = mock.Mock()
         stop.wait.side_effect = [False, True]
         listener._reap_idle_sessions(stop, 1)
-        self.kill.assert_called_once_with(self.session)
+        self.delete.assert_called_once()
 
     def test_cleanup_endpoint(self) -> None:
         def post(body):

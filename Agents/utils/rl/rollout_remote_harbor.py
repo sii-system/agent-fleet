@@ -16,6 +16,8 @@ import signal
 import subprocess
 import threading
 import time
+from collections.abc import Iterator
+from contextlib import ExitStack, contextmanager
 from datetime import datetime, timezone
 from hashlib import sha256
 from http import HTTPStatus
@@ -357,9 +359,11 @@ def _kill_zellij_session(session_name: str) -> bool:
     try:
         result = subprocess.run(
             ["zellij", "delete-session", "--force", session_name],
-            cwd=str(SCRIPT_DIR), capture_output=True, timeout=10, check=False,
+            cwd=str(SCRIPT_DIR), text=True, capture_output=True, timeout=10, check=False,
         )
-        return result.returncode == 0
+        return result.returncode == 0 or (
+            result.returncode == 2 and result.stderr.strip() == f'Session: "{session_name}" not found.'
+        )
     except (OSError, subprocess.TimeoutExpired):
         return False
 
@@ -615,25 +619,30 @@ def resolve_task_path(request: dict[str, Any]) -> Path:
     raise FileNotFoundError(f"task path does not exist: {dataset_root / task_id}")
 
 
-def _request_session_key(request: dict[str, Any]) -> str:
-    return _submission_session_name(
+@contextmanager
+def _reserve_submission_session(request: dict[str, Any]) -> Iterator[None]:
+    # Count users without holding the job lock during Zellij probes or result waits.
+    key = _submission_session_name(
         _first_nonempty(request.get("ray_submission_id")), str(request.get("dataset_name") or DEFAULT_DATASET_NAME),
     )
-
-
-def _enqueue_request(request: dict[str, Any]) -> tuple[str, Path]:
-    # Exclude eviction until publication without serializing cached Zellij probes.
-    key = _request_session_key(request)
     with _job_lock(key):
         JOB_ZELLIJ_ADMISSIONS[key] = JOB_ZELLIJ_ADMISSIONS.get(key, 0) + 1
     try:
-        return _enqueue_reserved_request(request)
+        yield
     finally:
         with _job_lock(key):
             _touch_submission_session(key)
             JOB_ZELLIJ_ADMISSIONS[key] -= 1
             if not JOB_ZELLIJ_ADMISSIONS[key]:
                 del JOB_ZELLIJ_ADMISSIONS[key]
+
+
+def _enqueue_request(request: dict[str, Any], *, scope: ExitStack | None = None) -> tuple[str, Path]:
+    # Standalone callers release at publication. HTTP callers keep the reservation
+    # through the last result poll, even after the worker removes its active file.
+    with ExitStack() as local_scope:
+        (scope or local_scope).enter_context(_reserve_submission_session(request))
+        return _enqueue_reserved_request(request)
 
 
 def _enqueue_reserved_request(request: dict[str, Any]) -> tuple[str, Path]:
@@ -863,37 +872,35 @@ class Handler(BaseHTTPRequestHandler):
                 request_id=request_id,
             )
             return
-        try:
-            request_id, result_path = _enqueue_request(request)
-            result = _wait_result(result_path, wait_timeout)
-            _append_trace({
-                "event": "returned",
-                "timestamp": _now(),
-                "request_id": request_id,
-                "task_id": result.get("task_id"),
-                "status": "completed" if result.get("ok") else "failed",
-                "duration_sec": round(time.monotonic() - started, 3),
-            })
-            self._send_json(HTTPStatus.OK, result)
-        except ValueError as exc:
-            self._send_failure(
-                HTTPStatus.BAD_REQUEST,
-                exc,
-                started=started,
-                request=request,
-                request_id=request_id,
-            )
-        except Exception as exc:  # noqa: BLE001 - HTTP boundary returns structured failures
-            self._send_failure(
-                HTTPStatus.INTERNAL_SERVER_ERROR,
-                exc,
-                started=started,
-                request=request,
-                request_id=request_id,
-            )
-        finally:
-            if request_id:
-                _touch_submission_session(_request_session_key(request))
+        with ExitStack() as scope:
+            try:
+                request_id, result_path = _enqueue_request(request, scope=scope)
+                result = _wait_result(result_path, wait_timeout)
+                _append_trace({
+                    "event": "returned",
+                    "timestamp": _now(),
+                    "request_id": request_id,
+                    "task_id": result.get("task_id"),
+                    "status": "completed" if result.get("ok") else "failed",
+                    "duration_sec": round(time.monotonic() - started, 3),
+                })
+                self._send_json(HTTPStatus.OK, result)
+            except ValueError as exc:
+                self._send_failure(
+                    HTTPStatus.BAD_REQUEST,
+                    exc,
+                    started=started,
+                    request=request,
+                    request_id=request_id,
+                )
+            except Exception as exc:  # noqa: BLE001 - HTTP boundary returns structured failures
+                self._send_failure(
+                    HTTPStatus.INTERNAL_SERVER_ERROR,
+                    exc,
+                    started=started,
+                    request=request,
+                    request_id=request_id,
+                )
 
 
 def main() -> int:
