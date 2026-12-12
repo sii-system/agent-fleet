@@ -149,11 +149,22 @@ async def serve(template: TrialConfig, root: Path, trials: Path, limit: int) -> 
             available = limit - len(tasks)
             if available:
                 # Request files retain their write time when published by atomic rename.
-                queued = sorted(pending.glob("*.json"), key=lambda path: (path.stat().st_mtime_ns, path.name))
-                for path in queued[:available]:
+                # A listener timeout may remove a pending file during either scan or claim.
+                queued = []
+                for path in pending.glob("*.json"):
+                    try:
+                        queued.append((path.stat().st_mtime_ns, path))
+                    except FileNotFoundError:
+                        continue
+                for _, path in sorted(queued):
                     target = active / path.name
-                    path.rename(target)
+                    try:
+                        path.rename(target)
+                    except FileNotFoundError:
+                        continue
                     tasks.add(asyncio.create_task(run(target)))
+                    if len(tasks) == limit:
+                        break
             try:
                 await asyncio.wait_for(stopping.wait(), timeout=0.5)
             except asyncio.TimeoutError:

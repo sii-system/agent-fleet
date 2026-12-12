@@ -168,6 +168,31 @@ class RolloutWorkerUtilsTest(unittest.TestCase):
                 ["trial-2", "trial-3"],
             )
 
+    def test_append_trace_finish_escapes_special_characters_as_valid_jsonl(self) -> None:
+        with tempfile.TemporaryDirectory() as root:
+            trace_log = Path(root) / "logs" / "trace.jsonl"
+            tricky_polar = '-polar"with\\slash\nand\ttab-é'
+            tricky_display = 'task "quoted"\\line1\nline2'
+
+            subprocess.run(
+                [
+                    "python3", str(SCRIPT), "append-trace-finish", "--", str(trace_log),
+                    "req-1", "task-1", tricky_display, "docker", "ray-sub-1", tricky_polar,
+                    "completed", "1.0", "",
+                ],
+                check=True,
+            )
+            lines = trace_log.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(lines), 1)
+            record = json.loads(lines[0])
+            self.assertRegex(record.pop("timestamp"), r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
+            self.assertEqual(record, {
+                "event": "finish", "request_id": "req-1", "task_id": "task-1",
+                "display_name": tricky_display, "environment_type": "docker",
+                "ray_submission_id": "ray-sub-1", "polar_task_id": tricky_polar,
+                "status": "completed", "reward": "1.0", "exception_type": "",
+            })
+
 
 if __name__ == "__main__":
     unittest.main()
