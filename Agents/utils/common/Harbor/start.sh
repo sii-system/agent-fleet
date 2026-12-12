@@ -110,13 +110,11 @@ harbor_stop_rollout_zellij_sessions() {
       defer_current="$session"
       continue
     fi
-    zellij kill-session "$session" >/dev/null 2>&1 || true
-    zellij delete-session "$session" >/dev/null 2>&1 || true
+    zellij delete-session --force "$session" >/dev/null 2>&1 || true
   done < <(zellij list-sessions --short 2>/dev/null || true)
 
   if [[ -n "$defer_current" ]]; then
-    zellij kill-session "$defer_current" >/dev/null 2>&1 || true
-    zellij delete-session "$defer_current" >/dev/null 2>&1 || true
+    zellij delete-session --force "$defer_current" >/dev/null 2>&1 || true
   fi
 }
 

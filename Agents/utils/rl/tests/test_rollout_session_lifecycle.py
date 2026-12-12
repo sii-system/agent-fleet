@@ -87,6 +87,32 @@ class SessionLifecycleTest(unittest.TestCase):
         self.assertFalse(listener.JOB_ZELLIJ_ADMISSIONS)
         self.helper.assert_called_once()
 
+    def test_concurrent_stale_probes_only_restart_once(self) -> None:
+        probes = threading.Barrier(2, timeout=5)
+        probed = threading.local()
+        restored = threading.Event()
+
+        def probe(name):
+            if not getattr(probed, "once", False):
+                probed.once = True
+                probes.wait()
+                return False
+            return restored.is_set()
+
+        def restart(*args, **kwargs):
+            restored.set()
+            return 0, self.session, ""
+
+        self.helper.reset_mock()
+        self.helper.side_effect = restart
+        with mock.patch.object(listener, "_zellij_session_exists", probe), ThreadPoolExecutor(max_workers=2) as pool:
+            futures = [
+                pool.submit(listener._ensure_submission_zellij, "job", "seta", self.queue, "model", "job")
+                for _ in range(2)
+            ]
+            self.assertEqual([f.result() for f in futures], [self.session, self.session])
+        self.helper.assert_called_once()
+
     def test_sweep_after_worker_finishes_waits_for_listener_to_return_result(self) -> None:
         handler = self.trial_handler(self.request)
         sweep_results = []
@@ -115,7 +141,7 @@ class SessionLifecycleTest(unittest.TestCase):
             handler.do_POST()
         self.assertEqual(handler._send_json.call_args.args[0], 500)
         self.assertFalse(listener.JOB_ZELLIJ_ADMISSIONS)
-        self.assertEqual(listener._evict_idle_submission_sessions(time.monotonic() + 10, 1), [self.session])
+        self.assertEqual(listener._evict_idle_submission_sessions(idle_ttl_sec=1), [self.session])
 
     def test_reaper_skips_inflight_and_retries_failed_teardown(self) -> None:
         self.assertEqual(listener._evict_idle_submission_sessions(), [])
