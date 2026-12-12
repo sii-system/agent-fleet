@@ -114,6 +114,50 @@ class IntFieldTest(unittest.TestCase):
         self.assertIsNone(gate.int_field({"total": "many"}, "total"))
 
 
+class QueueGateTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.queue = self.root / "queue" / "claude-code"
+        self.queue.mkdir(parents=True)
+        (self.root / "tasks.txt").write_text("fix-git\nsecond\n")
+        self.done = self.queue / "done.txt"
+        self.first = "1\tfix-git\t1.0\t\t/result.json\n"
+        self.done.write_text(self.first + "2\tsecond\t0.0\t\t/result.json\n")
+        self.failed = self.queue / "failed.txt"
+        self.failed.write_text("")
+        self.summary = (
+            "finished_at: 2026-12-12T04:15:30Z\nAGENT: claude-code\n"
+            "total: 2\nclaimed: 2\nremaining: 0\nrunning: 0\ndone: 2\nfailed: 0\n"
+        )
+
+    def test_queue_accepts_zero_reward_but_checks_expected_trials_and_shell(self):
+        verdict = gate.evaluate(self.summary, queue=self.queue, expected_trials=2)
+        self.assertTrue(verdict.passed, verdict.reasons)
+        self.assertEqual(float(verdict.stats["mean_reward"]), 0.5)
+        self.assertFalse(gate.evaluate(self.summary, queue=self.queue, expected_trials=3).passed)
+        self.assertFalse(gate.evaluate(self.summary, queue=self.queue, harbor_status=1).passed)
+
+    def test_worker_exceptions_and_failed_jobs_are_harness_errors(self):
+        self.done.write_text("1\tfix-git\t\tCancelledError\t/result.json\n")
+        self.failed.write_text("2\tsecond\t1\n")
+        report = self.summary.replace("done: 2\nfailed: 0", "done: 1\nfailed: 1")
+        verdict = gate.evaluate(report, queue=self.queue)
+        self.assertFalse(verdict.passed)
+        self.assertEqual(verdict.stats["unresolved"], 2)
+        self.assertEqual(verdict.stats["cancelled"], 1)
+
+    def test_missing_or_duplicate_records_cannot_pass(self):
+        (self.root / "summary.txt").write_text(self.summary)
+        for content in (self.first, self.first * 2):
+            self.done.write_text(content)
+            with contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(gate.main([
+                    "--output-path", str(self.root), "--queue-agent", "claude-code",
+                ]), 1)
+
+
 class EvaluateTest(unittest.TestCase):
     def test_harbor_job_stats_retry_contract(self):
         # Run with the pinned Harbor runner as well as the portable test suite.

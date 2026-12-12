@@ -441,11 +441,13 @@ jobs:
         id: health
         if: ${{ !cancelled() && steps.harbor.outcome != 'skipped' }}
         env:
+          QUEUE_AGENT: ${{ steps.params.outputs.backend == 'runfield' && steps.params.outputs.agent || '' }}
           HARBOR_STATUS: ${{ steps.harbor.outputs.status }}
           HEALTH_SUMMARY: ${{ runner.temp }}/harbor-health-${{ github.run_id }}-${{ github.run_attempt }}.md
         run: |
           set -euo pipefail
           python3 .github/scripts/e2e_harbor_gate.py \
+            --queue-agent "$QUEUE_AGENT" \
             --step-summary "$HEALTH_SUMMARY" \
             --output-path "${{ steps.params.outputs.output_path }}" \
             --harbor-status "${HARBOR_STATUS:-1}" \

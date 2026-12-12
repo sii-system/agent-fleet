@@ -1,12 +1,9 @@
 #!/usr/bin/env python3
 """Decide whether a Harbor e2e run proves the fleet still works.
 
-terminalbench21 is a Harbor registry dataset (env.sh:55,967), so the run is a
-single zellij pane running run_harbor_registry.sh -> harboropik.sh, and its
-final report is $OUTPUT_PATH/summary.txt as written by
-scripts/write_harbor_registry_summary.py. The worker queue files done.txt and
-failed.txt are touched empty on this path and never written, so they are
-deliberately not read.
+Docker uses the registry aggregate. Runfield materializes the dataset locally
+and runs one task per worker job. Its monitor reports queue totals, and workers
+record each final reward or exception in done.txt, or missing results in failed.txt.
 
 Errored and cancelled trials mean the harness broke. Completed trials carrying
 reward 0 are model outcomes and must not fail CI.
@@ -18,6 +15,7 @@ import argparse
 import os
 import re
 import sys
+from collections import Counter
 from pathlib import Path
 
 DEFAULT_MAX_HARNESS_FAILURE_RATIO = 0.10
@@ -63,11 +61,53 @@ class Verdict:
         self.stats = stats
 
 
+def queue_results(fields: dict[str, str], queue: Path) -> dict[str, int]:
+    """Validate terminal records against the final monitor snapshot."""
+    tasks = (queue.parent.parent / "tasks.txt").read_text(encoding="utf-8").splitlines()
+    total = len(tasks)
+    if (not fields.get("finished_at") or fields.get("AGENT") != queue.name
+            or int_field(fields, "total") != total or int_field(fields, "claimed") != total
+            or int_field(fields, "remaining") != 0 or int_field(fields, "running") != 0):
+        raise ValueError("incomplete worker queue summary")
+
+    seen = set()
+    rewards = Counter()
+    errors = cancelled = 0
+    for kind in ("done", "failed"):
+        rows = (queue / f"{kind}.txt").read_text(encoding="utf-8").splitlines()
+        if len(rows) != int_field(fields, kind):
+            raise ValueError(f"queue {kind} count differs from summary")
+        for row in rows:
+            parts = row.split("\t")
+            if len(parts) < (5 if kind == "done" else 3):
+                raise ValueError(f"malformed {kind} record")
+            index = int(parts[0])
+            if index in seen or not 1 <= index <= total or tasks[index - 1] != parts[1]:
+                raise ValueError("duplicate or unexpected queue task")
+            seen.add(index)
+            if kind == "failed" or parts[3] or not parts[2]:
+                errors += 1
+                if kind == "done" and parts[3] == "CancelledError":
+                    cancelled += 1
+            else:
+                reward = float(parts[2])
+                if reward not in (0, 1):
+                    raise ValueError("invalid Terminal-Bench reward")
+                rewards[str(reward)] += 1
+
+    fields.update(status="complete", completed=str(len(seen)), errored=str(errors),
+                  cancelled=str(cancelled))
+    if rewards:
+        fields["mean_reward"] = f"{rewards['1.0'] / sum(rewards.values()):.4f}"
+    return dict(rewards)
+
+
 def evaluate(
     summary_text: str | None,
     max_harness_failure_ratio: float = DEFAULT_MAX_HARNESS_FAILURE_RATIO,
     harbor_status: int = 0,
     expected_trials: int | None = None,
+    queue: Path | None = None,
 ) -> Verdict:
     stats: dict = {}
     reasons: list[str] = []
@@ -79,9 +119,9 @@ def evaluate(
         return Verdict(False, reasons, stats)
 
     fields = parse_summary(summary_text)
+    stats["rewards"] = queue_results(fields, queue) if queue else parse_reward_counts(summary_text)
     stats["status"] = fields.get("status", "<absent>")
     stats["mean_reward"] = fields.get("mean_reward", "unavailable")
-    stats["rewards"] = parse_reward_counts(summary_text)
 
     if stats["status"] != "complete":
         detail = fields.get("failure_reason") or "no failure_reason recorded"
@@ -89,12 +129,16 @@ def evaluate(
             f"Harbor status is {stats['status']!r}, not 'complete': {detail}"
         )
 
-    exit_code = int_field(fields, "harbor_exit_code")
-    stats["harbor_exit_code"] = exit_code
-    if exit_code is None:
-        reasons.append("summary.txt has no numeric harbor_exit_code")
-    elif exit_code != 0:
-        reasons.append(f"Harbor exited with code {exit_code}")
+    # Only the registry runner has a single Harbor process exit code.
+    if queue:
+        stats["harbor_exit_code"] = "per worker"
+    else:
+        exit_code = int_field(fields, "harbor_exit_code")
+        stats["harbor_exit_code"] = exit_code
+        if exit_code is None:
+            reasons.append("summary.txt has no numeric harbor_exit_code")
+        elif exit_code != 0:
+            reasons.append(f"Harbor exited with code {exit_code}")
 
     # Independent of Harbor's own code: catches the shell or zellij dying after
     # the summary was written.
@@ -113,7 +157,7 @@ def evaluate(
     completed = int_field(fields, "completed") or 0
     errored = int_field(fields, "errored") or 0
     cancelled = int_field(fields, "cancelled") or 0
-    retries = int_field(fields, "retries") or 0
+    retries = "unavailable" if queue else (int_field(fields, "retries") or 0)
     # Pinned Harbor 0.18.0 JobStats.increment counts every terminal result as completed,
     # including exceptions. Retrying removes the previous result from the final
     # stats; n_retries must not be subtracted from the remaining errors.
@@ -158,7 +202,7 @@ def evaluate(
         reasons.append(
             f"{unresolved} of {total} trials failed or never completed, exceeding the "
             f"allowance of {allowed} ({errored} errored, {cancelled} cancelled, "
-            f"{retries} retried)"
+            f"retries: {retries})"
         )
 
     return Verdict(not reasons, reasons, stats)
@@ -211,6 +255,7 @@ def render_summary(verdict: Verdict) -> str:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--queue-agent", choices=("", "claude-code", "opencode"), default="")
     parser.add_argument("--output-path", required=True, type=Path)
     parser.add_argument("--harbor-status", default=0, type=int)
     parser.add_argument(
@@ -241,6 +286,7 @@ def main(argv: list[str] | None = None) -> int:
             args.max_harness_failure_ratio,
             args.harbor_status,
             expected_trials,
+            queue=args.output_path / "queue" / args.queue_agent if args.queue_agent else None,
         )
     except (ValueError, OSError) as error:
         print(f"::error::unreadable Harbor summary: {error}", file=sys.stderr)
