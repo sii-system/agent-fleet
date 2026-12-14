@@ -87,6 +87,42 @@ class SessionLifecycleTest(unittest.TestCase):
         self.assertFalse(listener.JOB_ZELLIJ_ADMISSIONS)
         self.helper.assert_called_once()
 
+    def test_sibling_dataset_admission_pins_idle_session_sharing_submission_queue(self) -> None:
+        other_dataset = listener.DEFAULT_DATASET_ROOT.parent / "other-dataset"
+        (other_dataset / "task").mkdir(parents=True)
+        (other_dataset / "task" / "task.yaml").write_text("instruction: other\n")
+        ready = threading.Event()
+        release = threading.Event()
+        other_session = listener._submission_session_name("job", "other")
+        self.assertNotEqual(other_session, self.session)
+
+        def pause_other_admission(*args):
+            ready.set()
+            self.assertTrue(release.wait(5))
+            return other_session
+
+        with (
+            mock.patch.dict(os.environ, {"RL_DATASET_ROOTS": f"other={other_dataset}"}),
+            mock.patch.object(listener, "_ensure_submission_zellij", pause_other_admission),
+            mock.patch.object(listener, "_wait_result", return_value={"ok": True}),
+            ThreadPoolExecutor(max_workers=2) as pool,
+        ):
+            handler = self.trial_handler({**self.request, "dataset_name": "other", "request_id": "req-other"})
+            admission = pool.submit(handler.do_POST)
+            try:
+                self.assertTrue(ready.wait(5))
+                # Idle session A shares the same submission queue as dataset B's admission.
+                self.assertEqual(listener._evict_idle_submission_sessions(idle_ttl_sec=1), [])
+                self.delete.assert_not_called()
+            finally:
+                release.set()
+            admission.result(timeout=5)
+
+        self.assertFalse(listener.JOB_ZELLIJ_ADMISSIONS)
+        for pending in (self.queue / "pending").glob("*.json"):
+            pending.unlink()
+        self.assertEqual(listener._evict_idle_submission_sessions(idle_ttl_sec=1), [self.session])
+
     def test_concurrent_stale_probes_only_restart_once(self) -> None:
         probes = threading.Barrier(2, timeout=5)
         probed = threading.local()

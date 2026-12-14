@@ -272,6 +272,10 @@ def _submission_session_name(ray_submission_id: str, dataset_name: str) -> str:
     return f"hr-{session_digest}"
 
 
+def _queue_lock_key(queue_dir: Path) -> str:
+    return f"queue:{queue_dir.resolve()}"
+
+
 def _job_lock(job_slug: str) -> threading.Lock:
     with JOB_ZELLIJ_LOCKS_GUARD:
         lock = JOB_ZELLIJ_LOCKS.get(job_slug)
@@ -408,9 +412,10 @@ def _evict_idle_submission_sessions(
 
     evicted: list[str] = []
     for key, name, queue_dir in candidates:
-        with _job_lock(key):
+        queue_key = _queue_lock_key(queue_dir)
+        with _job_lock(queue_key), _job_lock(key):
             with JOB_ZELLIJ_LOCKS_GUARD:
-                if JOB_ZELLIJ_ADMISSIONS.get(key) or JOB_ZELLIJ_READY.get(key) != name:
+                if JOB_ZELLIJ_ADMISSIONS.get(queue_key) or JOB_ZELLIJ_READY.get(key) != name:
                     continue
                 if current_time - JOB_ZELLIJ_LAST_ACTIVITY[key] < ttl:
                     continue
@@ -628,19 +633,23 @@ def resolve_task_path(request: dict[str, Any]) -> Path:
 
 @contextmanager
 def _reserve_submission_session(request: dict[str, Any]) -> Iterator[str]:
-    # Count users without holding the job lock during Zellij probes or result waits.
+    # Pin the shared submission queue across admission, publication, and result wait
+    # so eviction of a sibling dataset session sharing that queue cannot kill a worker
+    # that claims this request.
+    ray_submission_id = _first_nonempty(request.get("ray_submission_id"))
     key = _submission_session_name(
-        _first_nonempty(request.get("ray_submission_id")), str(request.get("dataset_name") or DEFAULT_DATASET_NAME),
+        ray_submission_id, str(request.get("dataset_name") or DEFAULT_DATASET_NAME),
     )
-    with _job_lock(key):
-        JOB_ZELLIJ_ADMISSIONS[key] = JOB_ZELLIJ_ADMISSIONS.get(key, 0) + 1
+    queue_key = _queue_lock_key(_queue_for_submission(ray_submission_id))
+    with _job_lock(queue_key), JOB_ZELLIJ_LOCKS_GUARD:
+        JOB_ZELLIJ_ADMISSIONS[queue_key] = JOB_ZELLIJ_ADMISSIONS.get(queue_key, 0) + 1
     try:
         yield key
     finally:
-        with _job_lock(key):
-            JOB_ZELLIJ_ADMISSIONS[key] -= 1
-            if not JOB_ZELLIJ_ADMISSIONS[key]:
-                del JOB_ZELLIJ_ADMISSIONS[key]
+        with _job_lock(queue_key), JOB_ZELLIJ_LOCKS_GUARD:
+            JOB_ZELLIJ_ADMISSIONS[queue_key] -= 1
+            if not JOB_ZELLIJ_ADMISSIONS[queue_key]:
+                del JOB_ZELLIJ_ADMISSIONS[queue_key]
 
 
 def _enqueue_request(request: dict[str, Any]) -> tuple[str, Path]:
