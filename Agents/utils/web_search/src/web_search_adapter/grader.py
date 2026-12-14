@@ -227,8 +227,12 @@ def _json(text: str) -> dict:
 
 
 def _browsecomp_json_verdict(reply: str) -> bool | None:
+    candidate = reply.strip()
+    fenced = FENCED_BLOCK_RE.fullmatch(candidate)
+    if fenced and "```" not in fenced.group(1):
+        candidate = fenced.group(1).strip()
     try:
-        parsed = json.loads(reply)
+        parsed = json.loads(candidate)
     except json.JSONDecodeError:
         return None
     if not isinstance(parsed, dict):

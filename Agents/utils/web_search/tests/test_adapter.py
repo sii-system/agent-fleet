@@ -268,6 +268,15 @@ class AdapterTest(unittest.TestCase):
                 '{"correct":"no","reasoning":"The response wrote \'correct\': \'yes\'."}',
                 0.0,
             ),
+            ('```json\n{"correct":"yes"}\n```', 1.0),
+            (
+                '```json\n{"correct":"no","reasoning":"The response wrote \'correct\': \'yes\'."}\n```',
+                0.0,
+            ),
+            (
+                'reasoning: quoted\n```json\n{"correct":"yes"}\n```\ncorrect: no',
+                0.0,
+            ),
         )
         for reply, expected in cases:
             with (
@@ -278,6 +287,7 @@ class AdapterTest(unittest.TestCase):
 
         for bad_json_reply, error_type in (
             ('{"reasoning": "correct: yes"}', ValueError),
+            ('```json\n{"reasoning": "correct: yes"}\n```', ValueError),
             ('{"correct": "maybe", "reasoning": "correct: yes"}', ValueError),
             ('["correct: yes"]', TypeError),
         ):
