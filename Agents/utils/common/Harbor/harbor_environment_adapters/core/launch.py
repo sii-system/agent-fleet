@@ -185,12 +185,18 @@ def environment_args(plan: BackendPlan, config: Mapping[str, str], harbor_dir: P
             args += ["--ek", f"{key}={config.get(name, '')}"]
     elif caps.host_docker:
         args += ["--extra-docker-compose", str(harbor_dir / "overlays/unprivileged-task.yaml")]
+    for key, value in verifier_environment(config).items():
+        args += ["--ve", f"{key}={value}"]
+    return args
+
+
+def verifier_environment(config: Mapping[str, str]) -> dict[str, str]:
     workers = config.get("HARBOR_VERIFIER_XDIST_WORKERS")
     if workers:
         if not re.fullmatch(r"[1-9][0-9]*", workers):
             raise LaunchError("HARBOR_VERIFIER_XDIST_WORKERS must be a positive integer")
-        args += ["--ve", f"PYTEST_XDIST_AUTO_NUM_WORKERS={workers}"]
-    return args
+        return {"PYTEST_XDIST_AUTO_NUM_WORKERS": workers}
+    return {}
 
 
 def validate_verifier_transport(plan: BackendPlan, config: Mapping[str, str]) -> None:

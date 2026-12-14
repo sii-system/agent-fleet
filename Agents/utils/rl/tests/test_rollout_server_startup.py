@@ -16,6 +16,34 @@ ZELLIJ_HELPER = Path(__file__).resolve().parents[1] / "ensure_rl_job_zellij.sh"
 
 
 class RolloutServerStartupTest(unittest.TestCase):
+    def test_native_cli_rejects_invalid_options_before_launch(self) -> None:
+        for args in (
+            ["--port"],
+            ["--dataset", "--native"],
+            ["--concurrency", "0"],
+            ["--stop", "--port", "65536"],
+            ["--native", "--env", "runfield", "--trial-config", "absent.json"],
+        ):
+            with self.subTest(args=args):
+                self.assert_preflight_error(args)
+
+    def test_native_listener_does_not_inherit_benchmark_credentials(self) -> None:
+        stderr = self.assert_preflight_error(["--native", "--env", "runfield"])
+        self.assertIn("AGENT_FLEET_PROXY_AUTH_SECRET", stderr)
+        self.assertNotIn("benchmark-only", stderr)
+
+    def assert_preflight_error(self, args: list[str]) -> str:
+        result = subprocess.run(
+            ["bash", str(SCRIPT), *args],
+            check=False, capture_output=True, text=True, timeout=15,
+            env={
+                "PATH": os.environ["PATH"], "HOME": str(Path.home()), "API_KEY": "benchmark-only",
+                "AGENT_FLEET_CONFIG_LOADED_ROOT": str(SCRIPT.parents[3]),
+            },
+        )
+        self.assertEqual(result.returncode, 2, result.stderr)
+        return result.stderr
+
     def test_detached_listener_preserves_configured_path(self) -> None:
         source = SCRIPT.read_text(encoding="utf-8")
 

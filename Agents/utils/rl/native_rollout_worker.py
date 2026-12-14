@@ -1,6 +1,6 @@
 """Consume the existing rollout queue with one native Harbor TrialQueue.
 
-The host supplies a prepared Harbor TrialConfig, including cached runtime mounts.
+The host can supply a prepared Harbor TrialConfig or use the native RL defaults.
 Request overrides are copied per trial, never written to process environment.
 """
 
@@ -11,6 +11,7 @@ import json
 import logging
 import os
 import signal
+from collections.abc import Mapping
 from pathlib import Path
 from uuid import NAMESPACE_URL, uuid5
 
@@ -18,6 +19,7 @@ from harbor.models.job.config import RetryConfig
 from harbor.models.trial.config import TrialConfig
 from harbor.trial.queue import TrialQueue
 from harbor_environment_adapters.core.config import resolve_backend_plan
+from harbor_environment_adapters.core.launch import verifier_environment
 from rollout_worker_utils import (
     build_llm_kwargs,
     build_request_headers,
@@ -30,6 +32,20 @@ NATIVE_BACKEND_IMPORTS = {
     backend: resolve_backend_plan({"HARBOR_ENVIRONMENT_TYPE": backend}).environment_spec
     for backend in ("opensandbox", "runfield")
 }
+
+_MIRROR_ENV_KEYS = (
+    "PIP_INDEX_URL", "UV_INDEX_URL", "UV_DEFAULT_INDEX", "NPM_CONFIG_REGISTRY",
+    "GO111MODULE", "GOPROXY", "GOSUMDB", "RUSTUP_UPDATE_ROOT", "RUSTUP_DIST_SERVER",
+    "CARGO_REGISTRY_REPLACE_WITH", "CARGO_REGISTRY_URL", "CARGO_SOURCE_CRATES_IO_REPLACE_WITH",
+    "CARGO_SOURCE_MIRROR_REGISTRY", "CARGO_REGISTRIES_MIRROR_INDEX",
+)
+_CC_ENV_MAP = (
+    ("HARBOR_LOCAL_CLAUDE_TGZ_URL", "HARBOR_LOCAL_CLAUDE_TGZ_URL"),
+    ("HARBOR_LOCAL_WHEEL_SERVER_URL", "HARBOR_LOCAL_WHEEL_SERVER_URL"),
+    ("HARBOR_CC_CLAUDE_TGZ_MOUNT_PATH", "CC_OPIK_CLAUDE_TGZ_PATH"),
+    ("HARBOR_CC_PY_WHEEL_DIR_MOUNT_PATH", "CC_OPIK_PY_WHEEL_DIR"),
+    ("HARBOR_CC_NPM_CACHE_MOUNT_PATH", "CC_OPIK_NPM_CACHE_DIR"),
+)
 
 
 class RolloutTrialConfig(TrialConfig):
@@ -168,9 +184,57 @@ async def serve(template: TrialConfig, root: Path, trials: Path, limit: int) -> 
             await asyncio.gather(*tasks)
 
 
+def build_default_trial_config(environ: Mapping[str, str]) -> TrialConfig:
+    """Synthesize a default native TrialConfig from host rollout env vars."""
+    backend = environ.get("RL_ENVIRONMENT_TYPE") or environ.get("HARBOR_ENVIRONMENT_TYPE")
+    if environ.get("RL_AGENT", "claude-code") != "claude-code" or backend not in NATIVE_BACKEND_IMPORTS:
+        raise ValueError("Native rollout requires Claude Code with OpenSandbox or Runfield")
+    # Never forward a benchmark provider key to a per-request RL endpoint.
+    token = environ.get("AGENT_FLEET_PROXY_AUTH_SECRET", environ.get("RL_API_KEY"))
+    if not token or not token.strip() or token == "xxx":
+        raise ValueError("Set AGENT_FLEET_PROXY_AUTH_SECRET to the same value as the RL proxy")
+    mirrors = {k: environ[k] for k in _MIRROR_ENV_KEYS if environ.get(k)}
+    agent_env = {
+        **mirrors,
+        **{dst: environ[src] for src, dst in _CC_ENV_MAP if environ.get(src)},
+        "ANTHROPIC_AUTH_TOKEN": token,
+        "API_TIMEOUT_MS": str(int(float(environ.get("RL_LLM_TIMEOUT", "900")) * 1000)),
+        "CLAUDE_CODE_MAX_RETRIES": environ.get("RL_LLM_MAX_RETRIES", "0"),
+        "CC_OPIK_ENABLE_HOOK": "false",
+        "CLAUDE_CODE_DISABLE_AUTOUPDATER": environ.get("HARBOR_CLAUDE_CODE_DISABLE_AUTOUPDATER", "1"),
+        "CLAUDE_CODE_EFFORT_LEVEL": environ.get("HARBOR_CLAUDE_CODE_EFFORT_LEVEL", "max"),
+    }
+    if environ.get("RL_CLAUDE_CODE_MAX_OUTPUT_TOKENS"):
+        agent_env["CLAUDE_CODE_MAX_OUTPUT_TOKENS"] = environ["RL_CLAUDE_CODE_MAX_OUTPUT_TOKENS"]
+    kwargs = {key: environ[name] for key, name in (
+        ("version", "CLAUDE_CODE_VERSION"),
+        ("disallowed_tools", "HARBOR_DISALLOWED_TOOLS"),
+        ("append_system_prompt", "HARBOR_APPEND_SYSTEM_PROMPT"),
+    ) if environ.get(name)}
+    for name in ("max_turns", "max_new_tokens", "model_info", "collect_rollout_details", "enable_summarize"):
+        value = environ.get("RL_" + name.upper())
+        if value:
+            kwargs[name] = json.loads(value)
+    return TrialConfig.model_validate({
+        "task": {"path": environ.get("RL_DATASET_ROOT", ".")},
+        "timeout_multiplier": float(environ.get("HARBOR_TIMEOUT_MULTIPLIER", "3")),
+        "agent_setup_timeout_multiplier": float(environ.get("HARBOR_AGENT_SETUP_TIMEOUT_MULTIPLIER", "20")),
+        "agent": {"name": "claude-code", "model_name": environ.get("RL_MODEL_NAME", "policy"),
+                  "kwargs": kwargs, "env": agent_env},
+        "environment": {"import_path": NATIVE_BACKEND_IMPORTS[backend]},
+        "verifier": {"env": mirrors | verifier_environment(environ)},
+    })
+
+
+def load_trial_template(environ: Mapping[str, str]) -> TrialConfig:
+    if path := environ.get("RL_NATIVE_TRIAL_CONFIG"):
+        return TrialConfig.model_validate_json(Path(path).read_text())
+    return build_default_trial_config(environ)
+
+
 def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
-    template = TrialConfig.model_validate_json(Path(os.environ["RL_NATIVE_TRIAL_CONFIG"]).read_text())
+    template = load_trial_template(os.environ)
     if template.install_only or template.verifier.disable:
         raise ValueError("Native RL requires agent execution and verification")
     if template.environment.import_path not in NATIVE_BACKEND_IMPORTS.values():

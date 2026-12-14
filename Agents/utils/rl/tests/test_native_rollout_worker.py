@@ -12,7 +12,13 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "common" / "Harbor"))
-from native_rollout_worker import TrialConfig, configure_trial, serve
+from native_rollout_worker import (
+    TrialConfig,
+    build_default_trial_config,
+    configure_trial,
+    load_trial_template,
+    serve,
+)
 
 
 class NativeRolloutTest(unittest.TestCase):
@@ -297,6 +303,72 @@ class NativeRolloutTest(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as directory:
             asyncio.run(exercise(Path(directory)))
+
+    def test_build_default_trial_config_synthesizes_opensandbox_template(self):
+        template = build_default_trial_config({
+            "RL_AGENT": "claude-code",
+            "RL_ENVIRONMENT_TYPE": "opensandbox",
+            "RL_API_KEY": "xxx",
+            "AGENT_FLEET_PROXY_AUTH_SECRET": "proxy-secret-123",
+            "RL_DATASET_ROOT": "/datasets/seta",
+            "RL_LLM_TIMEOUT": "600",
+            "HARBOR_DISALLOWED_TOOLS": "WebSearch",
+            "CLAUDE_CODE_VERSION": "2.1.90",
+            "PIP_INDEX_URL": "https://pypi.org/simple/",
+        })
+        self.assertEqual(template.agent.name, "claude-code")
+        self.assertEqual(template.environment.import_path, "yicloud_opensandbox:YiCloudOpenSandboxEnvironment")
+        self.assertEqual(template.timeout_multiplier, 3.0)
+        self.assertEqual(template.agent_setup_timeout_multiplier, 20.0)
+        self.assertEqual(template.agent.env["ANTHROPIC_AUTH_TOKEN"], "proxy-secret-123")
+        self.assertEqual(template.agent.env["CC_OPIK_ENABLE_HOOK"], "false")
+        self.assertEqual(template.agent.env["CLAUDE_CODE_DISABLE_AUTOUPDATER"], "1")
+        self.assertEqual(template.agent.env["PIP_INDEX_URL"], "https://pypi.org/simple/")
+        self.assertEqual(template.verifier.env["PIP_INDEX_URL"], "https://pypi.org/simple/")
+        self.assertEqual(template.agent.kwargs["version"], "2.1.90")
+        self.assertEqual(template.agent.env["API_TIMEOUT_MS"], "600000")
+        self.assertEqual(template.agent.env["CLAUDE_CODE_MAX_RETRIES"], "0")
+        self.assertIn("WebSearch", template.agent.kwargs["disallowed_tools"])
+        configured = configure_trial(template, self.request(), Path("/trials"))
+        self.assertEqual(configured.agent.env["ANTHROPIC_AUTH_TOKEN"], "proxy-secret-123")
+        self.assertEqual(configured.agent.env["ANTHROPIC_BASE_URL"], "http://model-one")
+
+    def test_build_default_trial_config_supports_runfield(self):
+        template = build_default_trial_config({
+            "RL_AGENT": "claude-code",
+            "RL_ENVIRONMENT_TYPE": "runfield",
+            "AGENT_FLEET_PROXY_AUTH_SECRET": "proxy-secret-rf",
+            "HARBOR_VERIFIER_XDIST_WORKERS": "2",
+            "RL_MAX_TURNS": "128",
+            "RL_ENABLE_SUMMARIZE": "false",
+        })
+        self.assertEqual(template.environment.import_path, "runfield_sandbox:RunfieldSandboxEnvironment")
+        configured = configure_trial(template, self.request() | {"environment_type": "runfield"}, Path("/trials"))
+        self.assertEqual(configured.environment.import_path, "runfield_sandbox:RunfieldSandboxEnvironment")
+        self.assertEqual(configured.verifier.env["PYTEST_XDIST_AUTO_NUM_WORKERS"], "2")
+        self.assertEqual(configured.agent.kwargs["max_turns"], 128)
+        self.assertFalse(configured.agent.kwargs["enable_summarize"])
+
+    def test_benchmark_key_does_not_authorize_rollouts(self):
+        with self.assertRaisesRegex(ValueError, "AGENT_FLEET_PROXY_AUTH_SECRET"):
+            load_trial_template({"RL_ENVIRONMENT_TYPE": "runfield", "API_KEY": "benchmark-only"})
+
+    def test_build_default_trial_config_rejects_unsupported_agent_or_env(self):
+        for env in (
+            {"RL_AGENT": "opencode", "RL_ENVIRONMENT_TYPE": "opensandbox"},
+            {"RL_AGENT": "claude-code", "RL_ENVIRONMENT_TYPE": "docker"},
+        ):
+            with self.subTest(env=env), self.assertRaises(ValueError):
+                build_default_trial_config(env)
+
+    def test_load_trial_template_prefers_explicit_file_and_falls_back_to_default(self):
+        auto = load_trial_template({"AGENT_FLEET_PROXY_AUTH_SECRET": "auto-secret", "RL_ENVIRONMENT_TYPE": "runfield"})
+        self.assertEqual(auto.agent.env["ANTHROPIC_AUTH_TOKEN"], "auto-secret")
+        with tempfile.TemporaryDirectory() as directory:
+            config = Path(directory) / "custom.json"
+            config.write_text(self.template.model_dump_json(context={"redact_sensitive_env": False}))
+            loaded = load_trial_template({"RL_NATIVE_TRIAL_CONFIG": str(config)})
+            self.assertEqual(loaded.agent.env["ANTHROPIC_AUTH_TOKEN"], "unit-test-only")
 
 
 if __name__ == "__main__":
