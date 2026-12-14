@@ -372,9 +372,15 @@ class PiClientTest(unittest.TestCase):
         _stub_pi_script(self.bin_dir, stdout=_make_findings_response([]))
         self._make_client().review("verify", "frozen evidence", no_tools=True)
         captured = self.capture.read_text()
-        for flag in ("--no-tools", "--no-extensions", "--no-skills", "--no-context-files"):
+        for flag in ("--no-approve", "--no-tools", "--no-extensions", "--no-skills", "--no-context-files"):
             self.assertIn(f"arg=<{flag}>", captured)
         self.assertNotIn(f"cwd={self.repository_root.resolve()}", captured)
+
+    def test_tool_free_review_rejects_a_stream_with_tool_execution(self):
+        stream = _with_tool_calls(_make_findings_response([]), "read")
+        _stub_pi_script(self.bin_dir, stdout=stream)
+        with self.assertRaisesRegex(pi_review.PiReviewError, "unexpectedly executed tools"):
+            self._make_client().review("prompt", "diff", no_tools=True)
 
     def test_fetches_source_objects_without_checkout_or_persisted_credentials(self) -> None:
         client = self._make_client()
@@ -870,6 +876,7 @@ class FakePiClient:
         self.attached_diff_modes: list[int] = []
         self.source_manifests: list[dict] = []
         self.prepared_heads: list[str] = []
+        self.no_tools: list[bool] = []
         self.source_directories: list[Path] = []
 
     def prepare_source(
@@ -886,9 +893,11 @@ class FakePiClient:
         *,
         retry_malformed: bool = False,
         response_validator: object = None,
+        no_tools: bool = False,
     ) -> dict:
         self.prompts.append(prompt)
         self.inputs.append(model_input)
+        self.no_tools.append(no_tools)
         self.retry_malformed.append(retry_malformed)
         self.response_validators.append(response_validator)
         if self.source_directories:
@@ -1113,6 +1122,21 @@ class OrchestrationTest(unittest.TestCase):
         self.assertTrue(
             all(sentinel in model_input for model_input in pi_client.inputs)
         )
+
+    def test_tool_free_discovery_inlines_a_bounded_diff_and_marks_partial_coverage(self):
+        github = FakeGitHub()
+        github.files[0]["patch"] = "@@ -0,0 +1 @@\n+" + "🧪" * 50_000
+        client = FakePiClient([])
+        report = {}
+        pi_review.run_review(github, client, 7, "prompt", no_tools=True, report=report)
+        self.assertEqual(client.no_tools, [True] * 3)
+        self.assertEqual(client.prepared_heads, [])
+        self.assertEqual(client.attached_diffs, [])
+        for value in client.inputs:
+            self.assertIn("🧪", value)
+            self.assertLessEqual(len(value.encode()), pi_review.MAX_MODEL_INPUT_BYTES)
+        self.assertEqual(report["coverage"], "partial")
+        self.assertIn("Coverage: Partial", github.created[0][2])
 
     def test_attaches_complete_token_dense_diff_with_bounded_input(self) -> None:
         github = FakeGitHub()
@@ -1860,7 +1884,7 @@ class PiWorkflowContractTest(unittest.TestCase):
             event_path.write_text(json.dumps({"pull_request": {"number": 7, **github.pull}}))
             prompt_path.write_text("review prompt")
             args = mock.Mock(event_path=event_path, prompt_path=prompt_path, pi_bin=str(binary),
-                             verification_mode="off", no_publish=False, output=output)
+                             verification_mode="off", no_tools=False, no_publish=False, output=output)
             environment = {
                 "GITHUB_REPOSITORY": "example/repo", "GITHUB_TOKEN": github.token,
                 "GITHUB_WORKSPACE": str(root), "LLM_REVIEW_API_KEY": "fake-model-key",
@@ -1906,7 +1930,7 @@ class PiWorkflowContractTest(unittest.TestCase):
                 event_path=event_path,
                 prompt_path=prompt_path,
                 pi_bin="pi",
-                verification_mode="off", no_publish=False, output=None,
+                verification_mode="off", no_tools=False, no_publish=False, output=None,
             )
             environment = {
                 "GITHUB_REPOSITORY": "owner/repository",
@@ -1938,7 +1962,7 @@ class PiWorkflowContractTest(unittest.TestCase):
                 "review_id": pi_review.PI_REVIEW_ID,
                 "expected_head_sha": "event-head",
                 "expected_base_sha": "event-base",
-                "verification_mode": "off", "publish": True, "report": mock.ANY,
+                "verification_mode": "off", "no_tools": False, "publish": True, "report": mock.ANY,
             },
         )
 

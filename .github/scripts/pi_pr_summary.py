@@ -26,6 +26,7 @@ MAX_SUMMARY_DIFF_CHARS = _review.MAX_CHUNK_CHARS
 MAX_SUMMARY_INPUT_BYTES = 90_000
 MAX_FILE_INVENTORY = 100
 MAX_FILE_INVENTORY_BYTES = 20_000
+SUMMARY_HEADING = "<h3>PR Summary by Pi</h3>"
 MARKDOWN_ESCAPE_TABLE = str.maketrans(
     {character: f"\\{character}" for character in r"\`*_{}[]()#+-.!|~:/?="}
 )
@@ -232,7 +233,7 @@ def _truncate_utf8(value: str, limit: int) -> str:
 
 def render_summary(title: str, summary: Summary) -> str:
     lines = [
-        "<h3>PR Summary by Pi</h3>",
+        SUMMARY_HEADING,
         "",
         _safe_prose(title),
         "",
@@ -327,8 +328,27 @@ def run_summary(
     pi_client: Any,
     pull_number: int,
     prompt: str,
+    *,
+    expected_head_sha: str | None = None,
 ) -> str:
     pull = github.get_pull(pull_number)
+    head_sha = expected_head_sha or pull["head"]["sha"]
+
+    def current(candidate: dict) -> bool:
+        return (
+            candidate["state"] == "open"
+            and candidate["base"]["ref"] == "main"
+            and candidate["head"]["sha"] == head_sha
+        )
+
+    if not current(pull):
+        return "stale"
+    if any(
+        (item.get("user") or {}).get("login") == "github-actions[bot]"
+        and (item.get("body") or "").splitlines()[:1] == [SUMMARY_HEADING]
+        for item in github.list_issue_comments(pull_number)
+    ):
+        return "duplicate"
     raw_files = github.list_files(pull_number)
     files, skipped = _review.collect_files(raw_files)
     chunks, truncated = _review.build_chunks(
@@ -345,10 +365,13 @@ def run_summary(
     payload = pi_client.review(
         prompt,
         model_input,
+        no_tools=True,
         retry_malformed=True,
         response_validator=_validate_summary_response,
     )
     summary = validate_summary(payload, omit_invalid_diagram=True)
+    if not current(github.get_pull(pull_number)):
+        return "stale"
     github.create_issue_comment(
         pull_number,
         render_summary(str(pull.get("title") or ""), summary),
@@ -392,6 +415,7 @@ def main() -> int:
             pi_client,
             pull_number,
             args.prompt_path.read_text(encoding="utf-8"),
+            expected_head_sha=event["pull_request"].get("head", {}).get("sha"),
         )
     except (PiReviewError, PiSummaryError) as exc:
         print(f"pi PR summary failed: {exc}", file=sys.stderr)

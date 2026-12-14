@@ -1,13 +1,30 @@
 # Pi review discovery and verification
 
-The Pi review action traces changed contracts through callers, configuration,
-cleanup paths, and tests. Discovery returns candidate defects with optional
-`verification_context` source ranges. Missing tests alone are not defects.
-Each candidate is checked by a fresh, tool-free Pi invocation that tries to
-refute it using exact base/head source, including unchanged callers selected
-during discovery. The verifier reuses the frozen replay citation validator.
+The Pi review action looks for defects in the supplied diff. Discovery returns
+candidate defects with optional `verification_context` source ranges. When
+verification is enabled, a fresh, tool-free Pi invocation tries to refute each
+candidate using exact base/head source, including requested unchanged callers.
+The verifier reuses the frozen replay citation validator.
 It can abstain when evidence is missing; matching citations do not prove the
 model's causal reasoning is correct.
+
+## PR triggers
+
+The GitHub-hosted **Pi PR request** runs on `pull_request` with no token
+permissions, checkout, or secrets. It follows normal fork approval and merge
+conflict rules. Once it succeeds, the review and summary workflows run on
+`workflow_run` using the default branch revision and the `code-review` containers.
+The request title supplies a PR number hint because GitHub can omit fork PRs
+from the run's associated PR list. The resolver checks the open PR, repository,
+source branch and exact head SHA against GitHub. Neither workflow downloads
+PR artifacts or checks out PR code. Summaries apply only to openings against
+`main` and skip an existing Pi summary from the Actions bot.
+
+CI disables Pi tools, extensions, skills and context files for both jobs.
+Discovery sees up to 120,000 bytes of metadata and diff. Truncation marks
+coverage partial. Changes that require searching unchanged callers may be
+missed. The verifier can still request bounded source excerpts through the
+trusted Python code.
 
 ## Run modes
 
@@ -26,8 +43,8 @@ For automatic runs, set the repository/environment variable
 has a `verification_mode` choice and defaults `publish_review` to false. This
 runs the full discovery and verification path even if that revision already
 has a review; it writes only an evaluation report. Set `publish_review` to true
-to publish a manual review. The action still executes trusted base code, so a
-pre-merge check does not exercise proposed changes until the base includes them.
+to publish a manual review. Dispatch from the default branch. The workflow
+does not exercise proposed automation changes until they land there.
 
 Local evaluation uses the existing provider environment variables and a trusted
 checkout containing the event's base Git objects:
@@ -36,7 +53,7 @@ checkout containing the event's base Git objects:
 python3 .github/scripts/pi_pr_review.py \
   --event-path /tmp/pr-event.json \
   --prompt-path .github/scripts/pi_review_prompt.md \
-  --verification-mode enforce --no-publish \
+  --verification-mode enforce --no-tools --no-publish \
   --output /tmp/pi-review-evaluation.json
 ```
 
@@ -48,6 +65,8 @@ The reviewer checks both revisions again before publishing. Verification mode
 is included in the review identity so modes do not share duplicate markers.
 `--no-publish` requires `--output`. Output paths must not exist and local reports
 are created with mode 0600. CLI callers default to `off` for compatibility.
+Omitting `--no-tools` enables local tool-assisted discovery. Use that mode only
+with trusted inputs.
 
 ## Bounds and reports
 
@@ -67,8 +86,7 @@ numbered input counts toward the same 100 KB budget.
 Workflow timeout increases from 20 to 30 minutes to accommodate the additional
 pass. Shadow and enforce add up to six model invocations, with one bounded JSON
 repair each, plus base/head source preparation. Review provider and model
-configuration are unchanged. The prompted 16-call discovery budget is still
-advisory; this change does not enforce it.
+configuration are unchanged.
 
 Reports include revisions, discovery prompt/reviewer hashes, model, elapsed
 time, coverage, failed lenses, tool counts, original candidate records,

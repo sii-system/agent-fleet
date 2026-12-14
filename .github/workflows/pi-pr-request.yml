@@ -1,0 +1,19 @@
+name: Pi PR request
+# Fork runs can have an empty workflow_run.pull_requests list. The next
+# workflows treat this title as a hint and verify the PR against the API.
+run-name: "Pi ${{ github.event.action }} #${{ github.event.number }}"
+
+"on":
+  pull_request:
+    types: [opened, reopened, synchronize, ready_for_review]
+
+permissions: {}
+
+jobs:
+  request:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - run: |
+          set -euo pipefail
+          echo "Requesting Pi review"

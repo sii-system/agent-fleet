@@ -521,6 +521,9 @@ class SummaryRenderingTest(unittest.TestCase):
 class FakeGitHub:
     def __init__(self) -> None:
         self.pull = {
+            "state": "open",
+            "head": {"sha": "head-1"},
+            "base": {"ref": "main"},
             "title": "Add one-time PR summary",
             "body": "Summarize the initial pull request.",
         }
@@ -540,6 +543,10 @@ class FakeGitHub:
 
     def list_files(self, _number: int) -> list[dict[str, object]]:
         return self.files
+
+    def list_issue_comments(self, _number: int) -> list[dict]:
+        return [{"user": {"login": "github-actions[bot]"}, "body": body}
+                for _, body in self.comments]
 
     def create_issue_comment(self, number: int, body: str) -> dict[str, int]:
         self.comments.append((number, body))
@@ -564,7 +571,9 @@ class FakePi:
         *,
         retry_malformed: bool = False,
         response_validator: object = None,
+        no_tools: bool,
     ) -> dict[str, object]:
+        self.no_tools = no_tools
         self.calls.append((prompt, model_input))
         self.retry_malformed.append(retry_malformed)
         self.response_validators.append(response_validator)
@@ -586,6 +595,8 @@ class SummaryOrchestrationTest(unittest.TestCase):
         result = summary.run_summary(github, pi, 17, "summary prompt")
 
         self.assertEqual(result, "published")
+        self.assertTrue(pi.no_tools)
+        self.assertEqual(summary.run_summary(github, pi, 17, "summary prompt"), "duplicate")
         self.assertEqual(len(pi.calls), 1)
         self.assertEqual(len(github.comments), 1)
         self.assertEqual(github.comments[0][0], 17)
@@ -594,6 +605,14 @@ class SummaryOrchestrationTest(unittest.TestCase):
         self.assertIn("PR TITLE: Add one-time PR summary", model_input)
         self.assertIn("src/summary.py (modified, +12/-3)", model_input)
         self.assertIn("UNTRUSTED DIFF:", model_input)
+
+    def test_head_change_during_summary_suppresses_publication(self):
+        github = FakeGitHub()
+        updated = dict(github.pull, head={"sha": "head-2"})
+        github.get_pull = mock.Mock(side_effect=[github.pull, updated])
+        result = summary.run_summary(github, FakePi(), 17, "prompt", expected_head_sha="head-1")
+        self.assertEqual(result, "stale")
+        self.assertEqual(github.comments, [])
 
     def test_retries_malformed_or_schema_invalid_model_response(self) -> None:
         pi = FakePi()
@@ -734,7 +753,7 @@ class SummaryCliTest(unittest.TestCase):
             event_path = root / "event.json"
             prompt_path = root / "prompt.md"
             event_path.write_text(
-                json.dumps({"pull_request": {"number": 17}}),
+                json.dumps({"pull_request": {"number": 17, "head": {"sha": "head-1"}}}),
                 encoding="utf-8",
             )
             prompt_path.write_text("summary prompt", encoding="utf-8")
