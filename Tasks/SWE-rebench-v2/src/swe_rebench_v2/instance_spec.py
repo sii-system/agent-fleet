@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from typing import Any
 
 type Record = dict[str, Any]
+
+_FULL_COMMIT_SHA_RE = re.compile(r"[0-9a-fA-F]{40}|[0-9a-fA-F]{64}")
 
 
 def _difficulty(record: Record) -> str:
@@ -68,6 +71,11 @@ class InstanceSpec:
         base_commit = record.get("base_commit")
         if not isinstance(base_commit, str) or not base_commit:
             raise ValueError(f"Task {instance_id} is missing base_commit")
+        if not _FULL_COMMIT_SHA_RE.fullmatch(base_commit):
+            raise ValueError(
+                f"Task {instance_id} has invalid base_commit: "
+                f"expected full 40- or 64-character hex SHA, got {base_commit!r}"
+            )
 
         problem_statement = record.get("problem_statement")
         if not isinstance(problem_statement, str) or not problem_statement.strip():
