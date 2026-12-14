@@ -743,6 +743,12 @@ def _patch_claude_code_realtime_hooks() -> None:
                         f"{launch} --print 2>&1 | tee /logs/agent/claude-code.txt"
                     )
                 patched_command = _fix_unquoted_append_system_prompt(patched_command)
+                # Harbor 0.18 only exposes --append-system-prompt. Keep the RL
+                # replacement separate from the task on stdin and the existing flags.
+                system_prompt = os.environ.get("RL_CLAUDE_SYSTEM_PROMPT", "")
+                if prompt_on_stdin and os.environ.get("ROLLOUT") == "1" and system_prompt.strip():
+                    value = '"Primary working directory: $PWD"' + shlex.quote("\n" + system_prompt)
+                    patched_command = patched_command.replace(cli, f"{cli} --system-prompt {value}", 1)
                 web_mcp_path = (extra_env or {}).get("CC_WEB_MCP_PATH", "").strip()
                 if web_mcp_path:
                     config_json = shlex.quote(_build_web_mcp_config(
