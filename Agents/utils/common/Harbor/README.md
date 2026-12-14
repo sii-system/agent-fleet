@@ -99,6 +99,24 @@ hook replay is not yet supported by the native queue. Benchmark tracing is
 unchanged. Native RL logs/results live under the submission's `$JOBS_ROOT`;
 they do not use the fixed-benchmark aggregate monitor or summary.
 
+### Optional Claude Code system prompt for RL
+
+From the repository root, set this before starting the rollout listener to use
+the bundled short prompt for standard Claude Code trials.
+
+```bash
+export RL_CLAUDE_SYSTEM_PROMPT="$(cat Agents/utils/rl/claude_system_prompt.txt)"
+```
+
+The variable accepts trusted prompt text. An unset or blank value keeps the
+built-in prompt. With `ROLLOUT=1`, a nonblank value replaces the CLI's base
+instructions, including its built-in safety guidance. The bundled text includes
+scope and safety rules. Include equivalent safeguards in custom text.
+
+Fleet supplies the sandbox working directory. Harbor's appended instructions,
+the task on stdin, permission settings and tools stay separate. Benchmarks
+and active model-fusion launchers keep their normal prompts.
+
 ## Minimal Setup
 
 For normal benchmarks and nightlies, Harbor exports provider settings from the

@@ -207,12 +207,17 @@ class ClaudeCommandPatchTest(unittest.TestCase):
             agent = FakeClaudeCode()
             agent._extra_env = {"CC_OPIK_ENABLE_HOOK": "false"}
             instruction = "line one: ' --print -- ' $HOME $(false)\nline two\n"
-            asyncio.run(agent.run(instruction, object(), object()))
+            custom = "Use 'literal' $HOME and $(false)\n--append-system-prompt not a flag"
+            for rollout, system in (("0", custom), ("1", " ")):
+                with mock.patch.dict(os.environ, ROLLOUT=rollout, RL_CLAUDE_SYSTEM_PROMPT=system):
+                    asyncio.run(agent.run(instruction, object(), object()))
+                self.assertNotIn("--system-prompt", shlex.split(captured[-1]))
+            captured.clear()
+            with mock.patch.dict(os.environ, ROLLOUT="1", RL_CLAUDE_SYSTEM_PROMPT=custom):
+                asyncio.run(agent.run(instruction, object(), object()))
 
         stage, launch = captured
         self.assertNotIn("line one", launch)
-        argv = shlex.split(launch)
-        self.assertEqual(argv[argv.index("--append-system-prompt") + 1], "Use English only for all reasoning.")
         with tempfile.TemporaryDirectory() as tmp:
             env = {**os.environ, "CLAUDE_CONFIG_DIR": tmp}
             subprocess.run(["sh", "-ec", stage], env=env, check=True)
@@ -221,7 +226,11 @@ class ClaudeCommandPatchTest(unittest.TestCase):
             # Exercise the actual stdin redirect and tee, using cat as the Claude stand-in.
             log = Path(tmp) / "cli.log"
             launch = launch.replace("/logs/agent/claude-code.txt", shlex.quote(str(log)))
-            subprocess.run(["sh", "-ec", "claude() { cat; }; " + launch], env=env, capture_output=True, check=True)
+            stub = 'claude() { printf "%s\\0" "$@" > "$CLAUDE_CONFIG_DIR/argv"; cat; }; '
+            subprocess.run(["sh", "-ec", stub + launch], env=env, capture_output=True, check=True)
+            argv = (Path(tmp) / "argv").read_bytes().decode().split("\0")
+            self.assertEqual(argv[argv.index("--system-prompt") + 1], f"Primary working directory: {Path.cwd()}\n{custom}")
+            self.assertEqual(argv[argv.index("--append-system-prompt") + 1], "Use English only for all reasoning.")
             self.assertEqual(log.read_bytes(), ("Template prefix: " + instruction).encode())
             self.assertFalse(prompt_file.exists())
 
