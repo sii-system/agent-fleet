@@ -11,10 +11,10 @@ from pathlib import Path
 
 ROLLOUT_SESSION_HEADERS = {"x-session-id", "proxy-x-session-id"}
 BROWSE_LINE_VERDICT_RE = re.compile(
-    r"(?im)^\s*(?:[*_]{1,2})?(?:correct|judge)(?:[*_]{1,2})?\s*:\s*(?:[*_]{1,2})?['\"]?(yes|no)\b"
+    r"(?im)^[ \t]*(?:[*_]{1,2})?(?:correct|judge)(?:[*_]{1,2})?[ \t]*:[ \t]*(?:[*_]{1,2}[ \t]*)?['\"]?(yes|no)\b"
 )
-BROWSE_JSON_VERDICT_RE = re.compile(
-    r"(?i)[\"']correct[\"']\s*:\s*[\"']?(yes|no)\b"
+FENCED_BLOCK_RE = re.compile(
+    r"```(?:[^\n`]*\r?\n|json[ \t]*)(.*?)```", re.DOTALL | re.IGNORECASE
 )
 
 BROWSE_PROMPT = """Judge whether the following [response] to [question] is correct or not based on the precise and unambiguous [correct_answer] below.
@@ -170,15 +170,75 @@ def _chat(prompt: str) -> str:
     return body["choices"][0]["message"]["content"].strip()
 
 
-def _json(text: str) -> dict:
-    blocks = list(
-        re.finditer(r"```(?:json)?\s*(.*?)```", text, re.DOTALL | re.IGNORECASE)
-    )
-    raw = blocks[-1].group(1) if blocks else text
-    parsed = json.loads(raw)
+def _is_deepsearchqa_assessment(parsed: object) -> bool:
     if not isinstance(parsed, dict):
-        raise TypeError(f"invalid DeepSearchQA grader response: {text}")
-    return parsed
+        return False
+    result = parsed.get("Answer Correctness")
+    if not isinstance(result, dict):
+        return False
+    details = result.get("Correctness Details")
+    excessive = result.get("Excessive Answers", [])
+    return (
+        isinstance(details, dict)
+        and bool(details)
+        and all(type(v) is bool for v in details.values())
+        and isinstance(excessive, list)
+    )
+
+
+def _json(text: str) -> dict:
+    try:
+        parsed = json.loads(text)
+    except json.JSONDecodeError:
+        parsed = None
+    else:
+        if not isinstance(parsed, dict):
+            raise TypeError(f"invalid DeepSearchQA grader response: {text}")
+        return parsed
+
+    assessments: list[dict] = []
+    for block in FENCED_BLOCK_RE.finditer(text):
+        try:
+            candidate = json.loads(block.group(1))
+        except json.JSONDecodeError:
+            continue
+        if _is_deepsearchqa_assessment(candidate):
+            assessments.append(candidate)
+
+    if len(assessments) == 1:
+        return assessments[0]
+    if len(assessments) > 1:
+        first = assessments[0]["Answer Correctness"]
+        first_key = (
+            first["Correctness Details"],
+            first.get("Excessive Answers", []),
+        )
+        if all(
+            (
+                item["Answer Correctness"]["Correctness Details"],
+                item["Answer Correctness"].get("Excessive Answers", []),
+            )
+            == first_key
+            for item in assessments[1:]
+        ):
+            return assessments[0]
+        raise ValueError(f"conflicting DeepSearchQA grader assessments: {text}")
+    raise ValueError(f"invalid DeepSearchQA grader response: {text}")
+
+
+def _browsecomp_json_verdict(reply: str) -> bool | None:
+    try:
+        parsed = json.loads(reply)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(parsed, dict):
+        raise TypeError(f"invalid BrowseComp grader response: {reply}")
+    verdict = parsed.get("correct")
+    if isinstance(verdict, str):
+        normalized = verdict.strip().lower()
+        if normalized in {"yes", "no"}:
+            return normalized == "yes"
+    raise ValueError(f"invalid BrowseComp grader response: {reply}")
 
 
 def grade_browsecomp(reference: dict, response: str) -> dict[str, float]:
@@ -189,9 +249,10 @@ def grade_browsecomp(reference: dict, response: str) -> dict[str, float]:
             response=response,
         )
     )
+    json_verdict = _browsecomp_json_verdict(reply)
+    if json_verdict is not None:
+        return {"reward": float(json_verdict)}
     matches = list(BROWSE_LINE_VERDICT_RE.finditer(reply))
-    if not matches:
-        matches = list(BROWSE_JSON_VERDICT_RE.finditer(reply))
     if not matches:
         raise ValueError(f"invalid BrowseComp grader response: {reply}")
     return {"reward": float(matches[-1].group(1).lower() == "yes")}

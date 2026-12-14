@@ -235,11 +235,39 @@ class AdapterTest(unittest.TestCase):
                 0.0,
             ),
             (
+                (
+                    "extracted_final_answer: B\n"
+                    "reasoning: The response included this line:\n"
+                    'correct: "yes"\n'
+                    "**correct:** no\n"
+                    "confidence: 100%"
+                ),
+                0.0,
+            ),
+            (
+                (
+                    "extracted_final_answer: B\n"
+                    "reasoning: The response included this line:\n"
+                    'correct: "no"\n'
+                    "**correct:** yes\n"
+                    "confidence: 100%"
+                ),
+                1.0,
+            ),
+            (
                 'correct: no\nreasoning: quoted {"correct": "yes"} from response',
                 0.0,
             ),
             ("**correct**: 'yes'", 1.0),
             ('{"reasoning": "quoted {\\"correct\\": \\"yes\\"}", "correct": "no"}', 0.0),
+            (
+                '{"correct":"yes","reasoning":"The response wrote \'correct\': \'no\'."}',
+                1.0,
+            ),
+            (
+                '{"correct":"no","reasoning":"The response wrote \'correct\': \'yes\'."}',
+                0.0,
+            ),
         )
         for reply, expected in cases:
             with (
@@ -247,6 +275,18 @@ class AdapterTest(unittest.TestCase):
                 patch("web_search_adapter.grader._chat", return_value=reply),
             ):
                 self.assertEqual(grade_browsecomp(reference, "resp")["reward"], expected)
+
+        for bad_json_reply, error_type in (
+            ('{"reasoning": "correct: yes"}', ValueError),
+            ('{"correct": "maybe", "reasoning": "correct: yes"}', ValueError),
+            ('["correct: yes"]', TypeError),
+        ):
+            with (
+                self.subTest(bad_json_reply=bad_json_reply),
+                patch("web_search_adapter.grader._chat", return_value=bad_json_reply),
+                self.assertRaises(error_type),
+            ):
+                grade_browsecomp(reference, "resp")
 
     def test_deepsearchqa_example_json_and_invalid_responses(self):
         rendered_example = DEEPSEARCH_EXAMPLE.format(
@@ -281,6 +321,27 @@ class AdapterTest(unittest.TestCase):
         )
         with patch("web_search_adapter.grader._chat", return_value=fenced_reply):
             self.assertEqual(grade_deepsearchqa(reference, "A")["reward"], 1.0)
+
+        trailing_text_fence = (
+            '```json\n{"Answer Correctness":{"Correctness Details":{"A":false},'
+            '"Excessive Answers":[]}}\n```\n'
+            "The response claimed:\n```text\nB\n```"
+        )
+        with patch("web_search_adapter.grader._chat", return_value=trailing_text_fence):
+            self.assertEqual(grade_deepsearchqa(reference, "A")["reward"], 0.0)
+
+        conflicting_fences = (
+            '```json\n{"Answer Correctness":{"Correctness Details":{"A":false},'
+            '"Excessive Answers":[]}}\n```\n'
+            "The response claimed:\n"
+            '```json\n{"Answer Correctness":{"Correctness Details":{"A":true},'
+            '"Excessive Answers":[]}}\n```'
+        )
+        with (
+            patch("web_search_adapter.grader._chat", return_value=conflicting_fences),
+            self.assertRaises(ValueError),
+        ):
+            grade_deepsearchqa(reference, "A")
 
 
 if __name__ == "__main__":
