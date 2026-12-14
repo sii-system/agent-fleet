@@ -9,6 +9,7 @@ import os
 import re
 import shutil
 from collections import Counter
+from datetime import datetime, timezone
 from pathlib import Path
 
 HEADER_NAME_RE = re.compile(r"^[!#$%&'*+.^_`|~0-9A-Za-z-]+$")
@@ -265,6 +266,21 @@ def prune_trial_artifacts(worker_root: Path, keep: int) -> None:
         shutil.rmtree(path)
 
 
+def append_trace_finish(trace_log: Path, values: list[str]) -> None:
+    fields = (
+        "request_id", "task_id", "display_name", "environment_type", "ray_submission_id",
+        "polar_task_id", "status", "reward", "exception_type",
+    )
+    event = {
+        "event": "finish",
+        "timestamp": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        **dict(zip(fields, values, strict=True)),
+    }
+    trace_log.parent.mkdir(parents=True, exist_ok=True)
+    with trace_log.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(event, ensure_ascii=True) + "\n")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument(
@@ -279,6 +295,7 @@ def main() -> int:
             "build-llm-kwargs",
             "result-stats",
             "recent-results",
+            "append-trace-finish",
         ),
     )
     parser.add_argument("arguments", nargs="*")
@@ -335,6 +352,9 @@ def main() -> int:
         return 0
     if args.command == "recent-results":
         print(render_recent_results(Path(args.arguments[0])))
+        return 0
+    if args.command == "append-trace-finish":
+        append_trace_finish(Path(args.arguments[0]), args.arguments[1:])
         return 0
     if not args.arguments:
         parser.error("prune-trials requires path")

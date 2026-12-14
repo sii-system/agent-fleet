@@ -386,8 +386,11 @@ while true; do
   fi
 
   json_build_result "$request_file" "${result_file:-}" "$task_console_log" "$reward" "$exception_type" "$rc" "$result_out" "$status"
-  printf '{"event":"finish","timestamp":"%s","request_id":"%s","task_id":"%s","display_name":"%s","environment_type":"%s","ray_submission_id":"%s","polar_task_id":"%s","status":"%s","reward":"%s","exception_type":"%s"}\n' \
-    "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$request_id" "$task_name" "$display_name" "$environment_type" "$ray_submission_id" "$polar_task_id" "$status" "$reward" "$exception_type" >> "$RL_TRACE_LOG"
+  if ! python3 "$RL_SCRIPT_DIR/rollout_worker_utils.py" append-trace-finish -- \
+    "$RL_TRACE_LOG" "$request_id" "$task_name" "$display_name" "$environment_type" \
+    "$ray_submission_id" "$polar_task_id" "$status" "$reward" "$exception_type"; then
+    log_msg "warning: failed to append rollout finish trace"
+  fi
   log_msg "finished request=${request_id} display=${display_name} task=${task_name} status=${status} reward=${reward:-none} exception=${exception_type:-none} rc=${rc}"
   rm -f "$CURRENT_FILE" "$request_file"
   if ! python3 "$RL_SCRIPT_DIR/rollout_worker_utils.py" prune-trials \

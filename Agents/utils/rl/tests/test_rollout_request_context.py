@@ -49,7 +49,7 @@ class RolloutRequestContextTest(unittest.TestCase):
         task_path.mkdir(parents=True)
         (task_path / "task.yaml").write_text("instruction: test\n", encoding="utf-8")
 
-        job_queue_root = root_path / "queue" / "jobs"
+        job_queue_root = root_path.resolve() / "queue" / "jobs"
         trace_log = root_path / "trace.jsonl"
         ensure_zellij = mock.Mock(return_value="test-zellij-session")
         self.stack.enter_context(mock.patch.object(MODULE, "DEFAULT_DATASET_NAME", "seta"))
@@ -100,21 +100,94 @@ class RolloutRequestContextTest(unittest.TestCase):
                     MODULE._worker_options({key: invalid})
 
     def test_invalid_timeout_is_rejected_before_enqueue(self) -> None:
-        body = json.dumps({"request_timeout": "not-a-number"}).encode("utf-8")
-        handler = self._handler(body)
-        enqueue = mock.Mock(return_value=("request-1", Path("unused-result.json")))
-
-        with (
-            mock.patch.object(MODULE, "_enqueue_request", enqueue),
-            mock.patch.object(MODULE, "_append_trace"),
+        for key, value in (
+            ("request_timeout", "not-a-number"), ("request_timeout", "nan"),
+            ("request_timeout", "inf"), ("request_timeout", -1),
+            ("request_timeout", 0), ("request_timeout", True),
+            ("request_timeout", None), ("timeout", 0), ("timeout", float("-inf")),
         ):
-            handler.do_POST()
+            handler = self._handler(json.dumps({key: value}).encode())
+            with (
+                self.subTest(key=key, value=value),
+                mock.patch.object(MODULE, "_enqueue_request") as enqueue,
+                mock.patch.object(MODULE, "_append_trace"),
+            ):
+                handler.do_POST()
+                enqueue.assert_not_called()
+                self.assertEqual(handler._send_json.call_args.args[0], MODULE.HTTPStatus.BAD_REQUEST)
 
-        enqueue.assert_not_called()
-        self.assertEqual(
-            handler._send_json.call_args.args[0],
-            MODULE.HTTPStatus.BAD_REQUEST,
-        )
+    def test_duplicate_id_cannot_overwrite_pending_active_or_completed_request(self) -> None:
+        request = {"request_id": "same", "ray_submission_id": "ray", "task_id": "task-1"}
+        _, result, _, ensure = self._enqueue_with_temp_context(request)
+        pending = result.parent.parent / "pending" / result.name
+        active = result.parent.parent / "active" / result.name
+        original = pending.read_bytes()
+        ensure.reset_mock()
+        previous = pending
+        for path in (pending, active, result):
+            if path != pending:
+                previous.rename(path)
+            handler = self._handler(json.dumps(request | {"model_name": "other", "request_timeout": 0.01}).encode())
+            handler.do_POST()
+            status, payload = handler._send_json.call_args.args
+            self.assertEqual(status, MODULE.HTTPStatus.BAD_REQUEST)
+            self.assertIn("duplicate request_id", payload["detail"]["exception_message"])
+            self.assertEqual(path.read_bytes(), original)
+            previous = path
+        ensure.assert_not_called()
+        MODULE._enqueue_request(request | {"ray_submission_id": "another-ray"})
+
+    def test_concurrent_publication_admits_one_request_without_serializing_session_lookup(self) -> None:
+        _, result, _, ensure = self._enqueue_with_temp_context({"request_id": "seed"})
+        barrier = threading.Barrier(4, timeout=5)
+
+        def lookup(*args):
+            barrier.wait()
+            return "session"
+
+        ensure.side_effect = lookup
+
+        def enqueue(index):
+            request = {"request_id": "same", "ray_submission_id": "ray-submission-test",
+                       "task_id": "task-1", "model_name": str(index)}
+            try:
+                MODULE._enqueue_request(request)
+                return str(index)
+            except ValueError as exc:
+                self.assertIn("duplicate request_id", str(exc))
+                return None
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            admitted = [model for model in pool.map(enqueue, range(4)) if model is not None]
+        filename = MODULE._storage_id("same", prefix="request") + ".json"
+        payload = json.loads((result.parent.parent / "pending" / filename).read_text())
+        self.assertEqual(admitted, [payload["model_name"]])
+
+    def test_timeout_cancels_pending_only(self) -> None:
+        _, result, _, _ = self._enqueue_with_temp_context({})
+        pending = result.parent.parent / "pending" / result.name
+        with self.assertRaisesRegex(TimeoutError, "cancelled"):
+            MODULE._wait_result(result, timeout=0)
+        self.assertFalse(pending.exists())
+
+        active = result.parent.parent / "active" / result.name
+        active.write_text("claimed")
+        with self.assertRaises(TimeoutError):
+            MODULE._wait_result(result, timeout=0)
+        self.assertEqual(active.read_text(), "claimed")
+
+    def test_worker_finishing_during_timeout_cancellation_wins(self) -> None:
+        _, result, _, _ = self._enqueue_with_temp_context({})
+        pending = result.parent.parent / "pending" / result.name
+
+        def claim_and_finish(path):
+            self.assertEqual(path, pending)
+            path.rename(result.parent.parent / "active" / result.name)
+            result.write_text('{"ok": true}')
+            raise FileNotFoundError
+
+        with mock.patch.object(Path, "unlink", claim_and_finish):
+            self.assertEqual(MODULE._wait_result(result, timeout=0), {"ok": True})
 
     def test_internal_type_error_returns_server_error(self) -> None:
         handler = self._handler(b"{}")
@@ -174,7 +247,7 @@ class RolloutRequestContextTest(unittest.TestCase):
             task_path.mkdir(parents=True)
             (task_path / "task.yaml").write_text("instruction: test\n", encoding="utf-8")
 
-            job_queue_root = root_path / "queue" / "jobs"
+            job_queue_root = root_path.resolve() / "queue" / "jobs"
             trace_log = root_path / "trace.jsonl"
             ensure_zellij = mock.Mock(return_value="test-zellij-session")
             with (
@@ -535,6 +608,9 @@ class RolloutRequestContextTest(unittest.TestCase):
         self.stack.enter_context(mock.patch.object(MODULE, "DEFAULT_DATASET_ROOT", dataset_root))
         self.stack.enter_context(mock.patch.dict(os.environ, {"RL_DATASET_ROOTS": ""}))
 
+        alias = root_path / "dataset-link"
+        alias.symlink_to(dataset_root, target_is_directory=True)
+        self.assertEqual(MODULE._dataset_root("seta", str(alias)), dataset_root.resolve())
         self.assertEqual(MODULE._dataset_root("seta", str(dataset_root)), dataset_root.resolve())
         with self.assertRaisesRegex(ValueError, "dataset_root must match a configured dataset root"):
             MODULE._dataset_root("seta", str(root_path / "other"))
