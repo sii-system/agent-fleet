@@ -64,6 +64,10 @@ def configure_trial(template: TrialConfig, request: dict, trials_dir: Path) -> T
     agent["n_concurrent"] = None
     agent["model_name"] = model = request["model_name"]
     env = agent["env"]
+    # Background task notifications can restart a finished print session.
+    # Use Claude's own idle timer so a new turn cancels the pending exit.
+    env.setdefault("CLAUDE_CODE_DISABLE_BACKGROUND_TASKS", "1")
+    env.setdefault("CLAUDE_CODE_EXIT_AFTER_STOP_DELAY", "3000")
     env.update(HARBOR_TASK_ID=request["task_id"], HARBOR_RUN_ID=request["ray_submission_id"],
                HARBOR_DATASET=request["dataset_name"], OPIK_PROJECT_NAME=request["opik_project_name"])
     for key in ("ANTHROPIC_MODEL", "ANTHROPIC_DEFAULT_OPUS_MODEL", "ANTHROPIC_DEFAULT_SONNET_MODEL",

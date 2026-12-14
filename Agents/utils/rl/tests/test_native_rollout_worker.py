@@ -157,6 +157,17 @@ class NativeRolloutTest(unittest.TestCase):
         self.assertEqual(self.template.model_dump_json(), before)
         self.assertEqual(first.job_id, second.job_id)
 
+    def test_claude_session_defaults_respect_template_overrides(self):
+        trial = configure_trial(self.template, self.request(), Path("/trials"))
+        self.assertEqual(trial.agent.env["CLAUDE_CODE_DISABLE_BACKGROUND_TASKS"], "1")
+        self.assertEqual(trial.agent.env["CLAUDE_CODE_EXIT_AFTER_STOP_DELAY"], "3000")
+
+        overrides = {"CLAUDE_CODE_DISABLE_BACKGROUND_TASKS": "0", "CLAUDE_CODE_EXIT_AFTER_STOP_DELAY": "9000"}
+        self.template.agent.env.update(overrides)
+        trial = configure_trial(self.template, self.request(), Path("/trials"))
+        for key, value in overrides.items():
+            self.assertEqual(trial.agent.env[key], value)
+
     def test_request_budgets_and_sampling(self):
         request = self.request() | {"max_turns": "64", "temperature": 0.7, "top_p": 0.9,
                                    "collect_rollout_details": "true", "force_build": "false",
