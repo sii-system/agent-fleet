@@ -167,7 +167,7 @@ write_harbor_registry_summary() {
   return "$SUMMARY_RC"
 }
 harbor_stop_online_analysis() { return 0; }
-harbor_is_fixer_verification_main() { return 1; }
+cleanup_verifier_uv_bin_dir() { return 0; }
 python3() { [[ -f "$HARBOR_BENCHMARK_EXIT_FILE" ]] || echo early; return 1; }
 SCRIPT_DIR=/fixture
 trap record_harbor_benchmark_exit EXIT
