@@ -132,8 +132,12 @@ def configure_benchmark_models(benchmark: str) -> None:
     url, key = (separate_url, separate_key) if separate_url else (base, run_key)
     if is_lab:
         if not separate_url:
-            url = os.environ.get("ANTHROPIC_API_BASE", os.environ.get("ANTHROPIC_BASE_URL", url))
-            key = os.environ.get("ANTHROPIC_API_KEY", key)
+            role_url = os.environ.get(
+                "ANTHROPIC_API_BASE", os.environ.get("ANTHROPIC_BASE_URL", "")
+            ).strip()
+            if role_url:
+                url = role_url
+                key = os.environ.get("ANTHROPIC_API_KEY", key)
         url = url.rstrip("/").removesuffix("/v1/messages")
     root = api_root(url)
     if (is_lab and not separate_url and "ANTHROPIC_API_KEY" not in os.environ

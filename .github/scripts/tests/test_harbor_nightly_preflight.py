@@ -160,12 +160,13 @@ class PreflightTest(unittest.TestCase):
     def test_lab_probes_pinned_judge_and_exports_only_verifier_settings(self):
         for overrides, url, key in (
             ({}, "https://run.invalid/v1", "fake-run-key"),
+            ({"ANTHROPIC_API_KEY": "fake-provider-key"}, "https://run.invalid/v1", "fake-run-key"),
             ({"VERIFIER_BASE_URL_RAW": "https://judge.invalid/lab/v1/messages",
               "VERIFIER_API_KEY": "fake-judge-key"}, "https://judge.invalid/lab/v1", "fake-judge-key"),
             ({"ANTHROPIC_API_BASE": "https://role.invalid/v1/messages",
               "ANTHROPIC_API_KEY": "fake-role-key"}, "https://role.invalid/v1", "fake-role-key"),
         ):
-            with self.subTest(url=url):
+            with self.subTest(url=url, overrides=overrides):
                 status, env, calls, log = self.configure("harveyai/lab", **overrides)
                 self.assertEqual(status, 0, log)
                 self.assertEqual(calls, [mock.call(url, "claude-sonnet-4-6", key, "messages")])
