@@ -49,17 +49,32 @@ lock_file="${RL_JOB_RUNTIME_ROOT}/${session_slug}.lock"
 
 mkdir -p "$job_queue_dir/pending" "$job_queue_dir/active" "$job_queue_dir/results" "$job_runtime_dir" "$RL_JOB_RUNTIME_ROOT"
 
-session_exists() {
-  zellij list-sessions --short 2>/dev/null | grep -qx "$session_name"
-}
-
-session_ready() {
-  session_exists && [[ -s "$layout_file" ]]
+# Returns: 0 = confirmed present, 1 = confirmed absent, 2 = lookup failed.
+probe_zellij_session() {
+  local out rc=0
+  if command -v timeout >/dev/null 2>&1; then
+    out="$(timeout 5 zellij list-sessions --short 2>&1)" || rc=$?
+  else
+    out="$(zellij list-sessions --short 2>&1)" || rc=$?
+  fi
+  if [[ "$rc" -eq 0 ]]; then
+    if printf '%s\n' "$out" | grep -qx "$session_name"; then
+      return 0
+    fi
+    return 1
+  fi
+  if [[ "${out//$'\r'/}" == "No active zellij sessions found." ]]; then
+    return 1
+  fi
+  echo "failed to probe zellij sessions (exit $rc): $out" >&2
+  return 2
 }
 
 (
   if ! flock -x -w "${RL_JOB_ZELLIJ_LOCK_TIMEOUT:-10}" 9; then
-    if session_ready; then
+    probe_rc=0
+    probe_zellij_session || probe_rc=$?
+    if [[ "$probe_rc" -eq 0 && -s "$layout_file" ]]; then
       printf '%s\n' "$session_name"
       exit 0
     fi
@@ -67,9 +82,35 @@ session_ready() {
     exit 1
   fi
 
-  if session_ready; then
+  probe_rc=0
+  probe_zellij_session || probe_rc=$?
+  if [[ "$probe_rc" -eq 2 ]]; then
+    exit 1
+  fi
+  if [[ "$probe_rc" -eq 0 && -s "$layout_file" ]]; then
     printf '%s\n' "$session_name"
     exit 0
+  fi
+
+  # If a previous cleanup removed the runtime layout while zellij still lists
+  # the session, confirm teardown completes BEFORE publishing a new layout so a
+  # failed teardown cannot make the stale session appear ready.
+  if [[ "$probe_rc" -eq 0 ]]; then
+    kill_rc=0
+    del_rc=0
+    if command -v timeout >/dev/null 2>&1; then
+      timeout 10 zellij kill-session "$session_name" >/dev/null 2>&1 || kill_rc=$?
+      timeout 10 zellij delete-session --force "$session_name" >/dev/null 2>&1 || del_rc=$?
+    else
+      zellij kill-session "$session_name" >/dev/null 2>&1 || kill_rc=$?
+      zellij delete-session --force "$session_name" >/dev/null 2>&1 || del_rc=$?
+    fi
+    verify_rc=0
+    probe_zellij_session || verify_rc=$?
+    if [[ "$verify_rc" -ne 1 ]]; then
+      echo "failed to confirm teardown of stale zellij session $session_name (kill=$kill_rc delete=$del_rc probe=$verify_rc)" >&2
+      exit 1
+    fi
   fi
 
   ensure_zellij_web_sharing_config
@@ -84,16 +125,6 @@ session_ready() {
     JOBS_ROOT="${OUTPUT_PATH}/jobs/${agent_slug}/${submission_slug}" \
     "$RL_SCRIPT_DIR/gen_rl_rollout_zellij_layout.sh" "$layout_file" >/dev/null
 
-  # If a previous cleanup removed the runtime layout but zellij still lists the
-  # session, recreate it instead of returning an empty shell. Bound teardown so
-  # a stuck kill cannot exhaust RL_JOB_ZELLIJ_START_TIMEOUT before the ready loop.
-  if command -v timeout >/dev/null 2>&1; then
-    timeout 10 zellij kill-session "$session_name" >/dev/null 2>&1 || true
-    timeout 10 zellij delete-session "$session_name" >/dev/null 2>&1 || true
-  else
-    zellij kill-session "$session_name" >/dev/null 2>&1 || true
-    zellij delete-session "$session_name" >/dev/null 2>&1 || true
-  fi
   zellij_cmd="$(printf 'stty rows 54 cols 172; exec zellij --session %q --new-session-with-layout %q' "$session_name" "$layout_file")"
   # Worker and monitor logs are already persisted. Do not duplicate every
   # terminal repaint into an unbounded zellij typescript file.
@@ -113,13 +144,16 @@ session_ready() {
   # load.  Do not report failure while the detached session is still starting.
   ready_attempts=$(( (${RL_JOB_ZELLIJ_READY_TIMEOUT:-90} * 2) ))
   for _ in $(seq 1 "$ready_attempts"); do
-    if session_ready; then
+    ready_rc=0
+    probe_zellij_session || ready_rc=$?
+    if [[ "$ready_rc" -eq 0 && -s "$layout_file" ]]; then
       printf '%s\n' "$session_name"
       exit 0
     fi
     sleep 0.5
   done
 
+  rm -f "$layout_file"
   echo "failed to create zellij session: $session_name" >&2
   exit 1
 ) 9>"$lock_file"

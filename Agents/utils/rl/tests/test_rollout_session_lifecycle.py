@@ -135,12 +135,27 @@ class SessionLifecycleTest(unittest.TestCase):
         self.assertEqual(listener._evict_idle_submission_sessions(idle_ttl_sec=60), [])
         self.assertEqual(listener._evict_idle_submission_sessions(time.monotonic() + 65, 60), [self.session])
 
-    def test_failed_admission_releases_reservation(self) -> None:
-        handler = self.trial_handler(self.request)
-        with mock.patch.object(listener, "_zellij_session_exists", side_effect=OSError("probe failed")):
-            handler.do_POST()
-        self.assertEqual(handler._send_json.call_args.args[0], 500)
-        self.assertFalse(listener.JOB_ZELLIJ_ADMISSIONS)
+    def test_failed_admission_releases_reservation_without_teardown(self) -> None:
+        self.helper.reset_mock()
+        for failure in (
+            subprocess.TimeoutExpired("zellij", 5),
+            subprocess.CompletedProcess(["zellij"], 1, stdout="", stderr="ipc busy"),
+        ):
+            with self.subTest(failure=type(failure).__name__):
+                handler = self.trial_handler(self.request)
+                if isinstance(failure, Exception):
+                    self.delete.side_effect = failure
+                else:
+                    self.delete.side_effect = None
+                    self.delete.return_value = failure
+                handler.do_POST()
+                self.assertEqual(handler._send_json.call_args.args[0], 500)
+                self.assertFalse(listener.JOB_ZELLIJ_ADMISSIONS)
+                self.assertIn(self.session, listener.JOB_ZELLIJ_READY)
+                self.helper.assert_not_called()
+
+        self.delete.side_effect = None
+        self.delete.return_value = subprocess.CompletedProcess([], 0)
         self.assertEqual(listener._evict_idle_submission_sessions(idle_ttl_sec=1), [self.session])
 
     def test_reaper_skips_inflight_and_retries_failed_teardown(self) -> None:
@@ -201,6 +216,84 @@ class SessionLifecycleTest(unittest.TestCase):
         self.assertEqual(post(b'{"idle_ttl_sec": 1}'), (200, {
             "evicted_sessions": [self.session], "evicted_count": 1, "idle_ttl_sec": 1,
         }))
+
+
+class EnsureHelperFailureSafetyTest(unittest.TestCase):
+    def _base_env(self, root: Path, session_name: str) -> dict[str, str]:
+        (root / "env.sh").touch()
+        return {
+            "PATH": f"{root}:{os.environ['PATH']}",
+            "HOME": str(root),
+            "OUTPUT_PATH": str(root),
+            "HARBOR_SCRIPT_DIR": str(root),
+            "HARBOR_NATIVE_CONCURRENCY": "0",
+            "RL_WORKERS": "1",
+            "RL_JOB_RUNTIME_ROOT": str(root / "runtime"),
+            "RL_ZELLIJ_JOB_QUEUE_DIR": str(root / "queue"),
+            "RL_ZELLIJ_SESSION_NAME": session_name,
+            "RL_JOB_ZELLIJ_READY_TIMEOUT": "2",
+        }
+
+    def test_probe_failure_does_not_trigger_teardown(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        session_name = "hr-" + "a" * 32
+        calls = root / "zellij.log"
+        zellij = root / "zellij"
+        zellij.write_text(
+            "#!/usr/bin/env bash\nset -euo pipefail\n"
+            f'printf "%s\\n" "$*" >> "{calls}"\n'
+            'if [[ "$1" == "list-sessions" ]]; then echo "ipc failed" >&2; exit 1; fi\n',
+            encoding="utf-8",
+        )
+        zellij.chmod(0o755)
+        layout = root / "runtime" / ("session-" + "a" * 32) / f"harbor-rollout-session-{'a' * 32}.kdl"
+        layout.parent.mkdir(parents=True)
+        layout.write_text("layout {}\n", encoding="utf-8")
+
+        result = subprocess.run(
+            [str(listener.SCRIPT_DIR / "ensure_rl_job_zellij.sh"), "job"],
+            env=self._base_env(root, session_name),
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        logged = calls.read_text(encoding="utf-8").splitlines()
+        self.assertTrue(logged)
+        self.assertTrue(all(line.startswith("list-sessions") for line in logged), logged)
+
+    def test_failed_teardown_leaves_no_layout_marker_for_next_admission(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        session_name = "hr-" + "b" * 32
+        calls = root / "zellij.log"
+        zellij = root / "zellij"
+        zellij.write_text(
+            "#!/usr/bin/env bash\nset -euo pipefail\n"
+            f'printf "%s\\n" "$*" >> "{calls}"\n'
+            'case "${1:-}" in\n'
+            f'  list-sessions) echo "{session_name}" ;;\n'
+            "  kill-session|delete-session) exit 124 ;;\n"
+            "esac\n",
+            encoding="utf-8",
+        )
+        zellij.chmod(0o755)
+        layout = root / "runtime" / ("session-" + "b" * 32) / f"harbor-rollout-session-{'b' * 32}.kdl"
+        env = self._base_env(root, session_name)
+
+        first = subprocess.run(
+            [str(listener.SCRIPT_DIR / "ensure_rl_job_zellij.sh"), "job"],
+            env=env, check=False, capture_output=True, text=True, timeout=15,
+        )
+        self.assertNotEqual(first.returncode, 0)
+        self.assertFalse(layout.exists(), "must not publish layout after failed teardown")
+
+        second = subprocess.run(
+            [str(listener.SCRIPT_DIR / "ensure_rl_job_zellij.sh"), "job"],
+            env=env, check=False, capture_output=True, text=True, timeout=15,
+        )
+        self.assertNotEqual(second.returncode, 0)
+        self.assertFalse(layout.exists())
 
 
 @unittest.skipUnless(sys.platform == "linux", "requires GNU env and util-linux setsid")

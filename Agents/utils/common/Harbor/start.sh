@@ -89,9 +89,18 @@ harbor_report_foreground_result() {
 }
 
 harbor_stop_rollout_zellij_sessions() {
-  local session digest
+  local session digest list_out del_out list_rc=0 del_rc=0 failed=0
   local hr_re='^hr-([0-9a-f]{32})$'
   [[ -n "${RL_JOB_RUNTIME_ROOT:-}" ]] || return 0
+
+  list_out="$(zellij list-sessions --short 2>&1)" || list_rc=$?
+  if [[ "$list_rc" -ne 0 ]]; then
+    if [[ "${list_out//$'\r'/}" == "No active zellij sessions found." ]]; then
+      return 0
+    fi
+    echo "[ERROR] failed to list rollout zellij sessions (exit $list_rc): $list_out" >&2
+    return 1
+  fi
 
   # Kill every other owned session before the current ZELLIJ_SESSION_NAME so
   # running RESET_RUN=1 from inside an active rollout session does not abort
@@ -110,12 +119,24 @@ harbor_stop_rollout_zellij_sessions() {
       defer_current="$session"
       continue
     fi
-    zellij delete-session --force "$session" >/dev/null 2>&1 || true
-  done < <(zellij list-sessions --short 2>/dev/null || true)
+    del_rc=0
+    del_out="$(zellij delete-session --force "$session" 2>&1)" || del_rc=$?
+    if [[ "$del_rc" -ne 0 && ! ( "$del_rc" -eq 2 && "${del_out//$'\r'/}" == "Session: \"$session\" not found." ) ]]; then
+      echo "[ERROR] failed to delete rollout zellij session $session (exit $del_rc): $del_out" >&2
+      failed=1
+    fi
+  done <<< "$list_out"
 
   if [[ -n "$defer_current" ]]; then
-    zellij delete-session --force "$defer_current" >/dev/null 2>&1 || true
+    del_rc=0
+    del_out="$(zellij delete-session --force "$defer_current" 2>&1)" || del_rc=$?
+    if [[ "$del_rc" -ne 0 && ! ( "$del_rc" -eq 2 && "${del_out//$'\r'/}" == "Session: \"$defer_current\" not found." ) ]]; then
+      echo "[ERROR] failed to delete rollout zellij session $defer_current (exit $del_rc): $del_out" >&2
+      failed=1
+    fi
   fi
+
+  return "$failed"
 }
 
 ensure_zellij_web_sharing_config() {
@@ -532,7 +553,10 @@ fi
 if [[ "${RESET_RUN:-0}" == "1" ]]; then
   if [[ "$ROLLOUT" == "1" ]]; then
     "$RL_UTILS_DIR/run_rl_rollout_server.sh" --stop >/dev/null 2>&1 || true
-    harbor_stop_rollout_zellij_sessions
+    if ! harbor_stop_rollout_zellij_sessions; then
+      echo "[ERROR] failed to confirm teardown of owned rollout zellij sessions; preserving ownership state for retry" >&2
+      exit 1
+    fi
   elif [[ "${HARBOR_FIXER_VERIFICATION_RERUN:-0}" != "1" ]]; then
     zellij kill-session "$ZELLIJ_SESSION_NAME" >/dev/null 2>&1 || true
     zellij delete-session "$ZELLIJ_SESSION_NAME" >/dev/null 2>&1 || true

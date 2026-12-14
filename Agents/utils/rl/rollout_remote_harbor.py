@@ -337,10 +337,16 @@ def _zellij_session_exists(session_name: str) -> bool:
             timeout=5,
             check=False,
         )
-    except (OSError, subprocess.TimeoutExpired):
-        return False
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise RuntimeError(f"failed to probe zellij session {session_name}: {exc}") from exc
     if result.returncode != 0:
-        return False
+        detail = (result.stderr or result.stdout or "").strip()
+        if detail == "No active zellij sessions found.":
+            return False
+        raise RuntimeError(
+            f"failed to probe zellij session {session_name} "
+            f"(exit {result.returncode}): {detail}"
+        )
     return session_name in {line.strip() for line in result.stdout.splitlines() if line.strip()}
 
 
