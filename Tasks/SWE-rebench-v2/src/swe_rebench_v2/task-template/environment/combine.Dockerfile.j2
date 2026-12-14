@@ -3,6 +3,12 @@ FROM --platform=linux/amd64 {{ spec.install_config.image_name }}
 
 RUN <<-DOCKER_RUN_EOF
     set -eux;
+    if [ -e '{{ project_dir }}' ] || [ -L '{{ project_dir }}' ]; then
+        [ -d '{{ project_dir }}' ] && [ -z "$(ls -A '{{ project_dir }}')" ] || {
+            echo "Destination {{ project_dir }} already exists and is not an empty directory" >&2;
+            exit 1;
+        };
+    fi;
     git init {{ project_dir }};
     cd {{ project_dir }};
     git remote add origin https://github.com/{{ spec.clone_repo }};

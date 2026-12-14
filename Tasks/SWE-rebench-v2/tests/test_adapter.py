@@ -30,7 +30,7 @@ def _record() -> dict[str, Any]:
     return {
         "instance_id": "owner__project-1",
         "repo": "owner/project",
-        "base_commit": "0123456789abcdef",
+        "base_commit": "0123456789abcdef0123456789abcdef01234567",
         "problem_statement": "Fix the bug without seeing the gold patch.",
         "patch": "diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n@@ -1 +1 @@\n-old\n+new",
         "test_patch": "diff --git a/test_a.py b/test_a.py\n--- a/test_a.py\n+++ b/test_a.py\n@@ -1 +1 @@\n-old\n+new",
@@ -287,6 +287,7 @@ def test_generated_dockerfile_excludes_future_commits_tags_and_reflogs(
     work = tmp_path / "work"
     target = tmp_path / "project"
     subprocess.run(["git", "init", "--bare", str(remote)], check=True, capture_output=True)
+    # Mirror GitHub's support for fetching pinned non-tip SHAs by full object ID.
     subprocess.run(
         ["git", "-C", str(remote), "config", "uploadpack.allowAnySHA1InWant", "true"],
         check=True,
@@ -380,6 +381,45 @@ def test_generated_dockerfile_excludes_future_commits_tags_and_reflogs(
     (target / "a.py").write_text("agent edit\n", encoding="utf-8")
     subprocess.run(["git", "-C", str(target), "checkout", base_sha, "--", "a.py"], check=True)
     assert (target / "a.py").read_text(encoding="utf-8") == "v1-base\n"
+
+    # Reject a pre-seeded checkout (e.g. a base image with existing repo history)
+    # without deleting or modifying its contents.
+    preseeded = tmp_path / "preseeded"
+    subprocess.run(
+        ["git", "clone", f"file://{remote}", str(preseeded)],
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(["git", "-C", str(preseeded), "remote", "remove", "origin"], check=True)
+    preseeded_script = run_body.replace(
+        f"https://github.com/{record['repo']}", f"file://{remote}"
+    ).replace("/project", str(preseeded))
+    failed = subprocess.run(
+        ["bash", "-c", preseeded_script],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert failed.returncode != 0
+    assert "already exists and is not an empty directory" in failed.stderr
+    assert (preseeded / "a.py").read_text(encoding="utf-8") == "GOLD_FIX_SECRET\n"
+
+
+@pytest.mark.parametrize(
+    "bad_commit",
+    ["0123456789abcdef", "not-a-sha", "0123456789abcdef0123456789abcdef0123456g"],
+)
+def test_non_full_sha_base_commit_fails_without_partial_task(
+    tmp_path: Path, bad_commit: str
+) -> None:
+    record = _record()
+    record["base_commit"] = bad_commit
+    adapter = SWERebenchV2Adapter(tmp_path, source="sample.json")
+
+    with pytest.raises(ValueError, match="invalid base_commit"):
+        adapter.generate_task(record)
+
+    assert not (tmp_path / record["instance_id"]).exists()
 
 
 def test_task_config_matches_current_harbor_schema(tmp_path: Path) -> None:

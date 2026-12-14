@@ -94,6 +94,15 @@ bash Agents/utils/common/Harbor/task_image_manager/prebuild_dataset.sh \
   <generated-harbor-dataset> agent-fleet-swe-rebench-v2
 ```
 
+Task Dockerfiles require an empty project directory and fetch only the pinned
+full `base_commit` SHA (auto-following tags in its ancestry) so future commits
+and gold patches are never copied into task images. Input records must provide
+a full 40- or 64-character commit SHA, and any configured
+`HARBOR_TASK_IMAGE_GITHUB_MIRROR_URL` must support fetching pinned commits by
+full SHA (for example, Git protocol v2 or
+`uploadpack.allowReachableSHA1InWant` / `uploadpack.allowAnySHA1InWant`). The
+build fails rather than falling back to a full clone.
+
 Run the local dataset with the benchmark alias. The alias selects the portable
 Python verifier bundle required by base images that do not provide Python:
 
