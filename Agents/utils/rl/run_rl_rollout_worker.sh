@@ -6,7 +6,6 @@ HARBOR_SCRIPT_DIR="${HARBOR_SCRIPT_DIR:-$(cd "$RL_SCRIPT_DIR/../common/Harbor" &
 . "$HARBOR_SCRIPT_DIR/env.sh"
 
 if [[ "$HARBOR_NATIVE_CONCURRENCY" == "1" ]]; then
-  : "${RL_NATIVE_TRIAL_CONFIG:?prepared Harbor TrialConfig is required}"
   case "$HARBOR_OPENSANDBOX_COMMAND_MODE" in
     sync|async) ;;
     *) echo "[ERROR] HARBOR_OPENSANDBOX_COMMAND_MODE must be sync or async" >&2; exit 2 ;;

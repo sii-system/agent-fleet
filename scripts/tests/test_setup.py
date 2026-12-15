@@ -247,6 +247,21 @@ exit 0
         )
         return env
 
+    def test_rollout_setup_skips_benchmark_config_and_pi(self):
+        env = self.setup_env()
+        env.update(RL_ENVIRONMENT_TYPE="runfield", SETUP_TEST_DOCKER_DENY="1")
+        existing = self.home / ".bashrc"
+        existing.write_text("export EXISTING=1\n")
+        config = self.repo / "config.local.env"
+        config.write_text("OPIK_URL=''\n")
+        result = subprocess.run([str(SETUP), "--rollout"], env=env, input="",
+                                capture_output=True, text=True, check=False)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("Skipping Harbor runner setup", result.stdout + result.stderr)
+        self.assertFalse((self.state / "npm.log").exists())
+        self.assertEqual(existing.read_text(), "export EXISTING=1\n")
+        self.assertEqual(config.read_text(), "OPIK_URL=''\n")
+
     def test_setup_installs_pi_and_preserves_task_container_claude_artifacts(self):
         env = self.setup_env()
         env.update(

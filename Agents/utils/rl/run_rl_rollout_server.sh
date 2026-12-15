@@ -3,25 +3,91 @@ set -euo pipefail
 
 RL_SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 HARBOR_SCRIPT_DIR="${HARBOR_SCRIPT_DIR:-$(cd "$RL_SCRIPT_DIR/../common/Harbor" && pwd)}"
+DETACH_MODE=false
+STOP_MODE=false
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --dataset|--dataset-name|--output-root|--concurrency|--env|--port|--model-prefix|--trial-config)
+      if [[ -z "${2:-}" || "$2" == --* ]]; then
+        echo "[ERROR] $1 requires a value" >&2
+        exit 2
+      fi ;;
+  esac
+  case "$1" in
+    --detach)        DETACH_MODE=true; shift ;;
+    --stop)          STOP_MODE=true; shift ;;
+    --dataset)
+      DATASET_PATH="$(cd -- "$2" && pwd -P)"
+      export DATASET_PATH RL_DATASET_ROOT="$DATASET_PATH"
+      shift 2 ;;
+    --dataset-name)  export RL_DATASET_NAME="$2"; shift 2 ;;
+    --output-root)
+      value="$2"
+      [[ "$value" == /* ]] || value="$PWD/$value"
+      export OUTPUT_ROOT="$value"
+      shift 2 ;;
+    --concurrency)   export RL_MAX_CONCURRENT="$2" RL_WORKERS="$2" HARBOR_N_CONCURRENT="$2"; shift 2 ;;
+    --env)           export RL_ENVIRONMENT_TYPE="$2" HARBOR_ENVIRONMENT_TYPE="$2"; shift 2 ;;
+    --port)          export RL_PORT="$2"; shift 2 ;;
+    --model-prefix)  export RL_MODEL_PREFIX="$2"; shift 2 ;;
+    --native)        export HARBOR_NATIVE_CONCURRENCY=1; shift ;;
+    --no-native)     export HARBOR_NATIVE_CONCURRENCY=0; shift ;;
+    --trial-config)
+      value="$2"
+      [[ "$value" == /* ]] || value="$PWD/$value"
+      export RL_NATIVE_TRIAL_CONFIG="$value"
+      shift 2 ;;
+    -h|--help)
+      cat <<'EOF'
+Usage: bash Agents/utils/rl/run_rl_rollout_server.sh [options]
+
+Options:
+  --dataset <dir>         Harbor task directory (sets DATASET_PATH / RL_DATASET_ROOT)
+  --dataset-name <name>   Registered dataset name (default: seta)
+  --output-root <dir>     Fleet run output root (default: <repo>/runs)
+  --concurrency <N>       Max concurrent trials (default: 16)
+  --env <type>            Sandbox backend: opensandbox | runfield | docker
+  --port <port>           Listener HTTP port (default: 19001)
+  --model-prefix <prefix> Model prefix (e.g. anthropic)
+  --native                Enable native TrialQueue (auto-builds TrialConfig if unset)
+  --no-native             Use legacy per-worker Zellij mode
+  --trial-config <file>   Explicit RL_NATIVE_TRIAL_CONFIG JSON
+  --detach                Run listener in background and wait for /health
+  --stop                  Stop the running RL rollout listener
+EOF
+      exit 0
+      ;;
+    *)
+      echo "[ERROR] Unknown option: $1 (use --help)" >&2
+      exit 2
+      ;;
+  esac
+done
+
+export ROLLOUT=1
+if [[ "$STOP_MODE" == true && "$DETACH_MODE" == true ]]; then
+  echo "[ERROR] Choose either --stop or --detach" >&2
+  exit 2
+fi
+
 # The cache and Harbor adapter must follow the rollout agent even when this
 # server is invoked directly rather than through the Harbor start wrapper.
 if [[ -n "${RL_AGENT:-}" ]]; then
   export AGENT="$RL_AGENT"
 fi
 . "$HARBOR_SCRIPT_DIR/env.sh"
+if [[ ! "${RL_PORT:-19001}" =~ ^[1-9][0-9]{0,4}$ || "${RL_PORT:-19001}" -gt 65535 ]]; then
+  echo "[ERROR] Expected a port between 1 and 65535" >&2
+  exit 2
+fi
+# A direct --stop may run under a different RUN_ID. Keep custom PID and runtime paths.
+if [[ -n "${OUTPUT_ROOT:-}" && -n "${RL_PORT:-}" &&
+      "$RL_SERVER_PID_FILE" == "$OUTPUT_ROOT/${RUN_ID:-}/runtime/${AGENT:-}/rl-rollout-server.pid" ]]; then
+  RL_SERVER_PID_FILE="$OUTPUT_ROOT/rl-rollout-server-$RL_PORT.pid"
+fi
 
 # Prevent a failed long-lived rollout UI process from filling the run disk.
 ulimit -c 0 >/dev/null 2>&1 || true
-
-DETACH_MODE=false
-STOP_MODE=false
-if [[ "${1:-}" == "--detach" ]]; then
-  DETACH_MODE=true
-  shift
-elif [[ "${1:-}" == "--stop" ]]; then
-  STOP_MODE=true
-  shift
-fi
 
 server_is_running() {
   local pid="${1:-}"
@@ -74,6 +140,14 @@ if [[ "$STOP_MODE" == "true" ]]; then
   exit 0
 fi
 
+if [[ ! "${RL_MAX_CONCURRENT:-16}" =~ ^[1-9][0-9]*$ ]]; then
+  echo "[ERROR] Expected positive concurrency" >&2
+  exit 2
+fi
+if [[ "${HARBOR_NATIVE_CONCURRENCY:-0}" == 1 ]]; then
+  validate_native_rollout_config || exit 2
+fi
+
 rollout_python="$(command -v python3 2>/dev/null || true)"
 if [[ -z "$rollout_python" || ! -x "$rollout_python" ]]; then
   echo "python3 is required to start the rollout listener" >&2
@@ -88,7 +162,7 @@ if ! "$rollout_python" "$RL_SCRIPT_DIR/rollout_worker_utils.py" request-headers 
 fi
 
 mkdir -p "$RL_TRIALS_DIR" "$RL_ACTIVE_DIR" "$RL_QUEUE_DIR/pending" "$RL_QUEUE_DIR/results" \
-  "$RL_JOB_QUEUE_ROOT" "$RL_JOB_RUNTIME_ROOT" "$(dirname "$RL_TRACE_LOG")" "$RUNTIME_DIR"
+  "$RL_JOB_QUEUE_ROOT" "$RL_JOB_RUNTIME_ROOT" "$(dirname "$RL_TRACE_LOG")" "$(dirname "$RL_SERVER_PID_FILE")" "$RUNTIME_DIR"
 touch "$RL_TRACE_LOG" "$RL_SERVER_LOG"
 
 existing_pid="$(server_pid)"

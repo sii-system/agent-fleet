@@ -12,7 +12,13 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "common" / "Harbor"))
-from native_rollout_worker import TrialConfig, configure_trial, serve
+from native_rollout_worker import (
+    TrialConfig,
+    build_default_trial_config,
+    configure_trial,
+    load_trial_template,
+    serve,
+)
 
 
 class NativeRolloutTest(unittest.TestCase):
@@ -350,6 +356,151 @@ class NativeRolloutTest(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as directory:
             asyncio.run(exercise(Path(directory)))
+
+    def test_build_default_trial_config_synthesizes_opensandbox_template(self):
+        template = build_default_trial_config({
+            "RL_AGENT": "claude-code",
+            "RL_ENVIRONMENT_TYPE": "opensandbox",
+            "RL_API_KEY": "xxx",
+            "AGENT_FLEET_PROXY_AUTH_SECRET": "proxy-secret-123",
+            "RL_DATASET_ROOT": "/datasets/seta",
+            "RL_LLM_TIMEOUT": "600",
+            "HARBOR_DISALLOWED_TOOLS": "WebSearch",
+            "CLAUDE_CODE_VERSION": "2.1.90",
+            "PIP_INDEX_URL": "https://pypi.org/simple/",
+            "HARBOR_CC_NODE_DIST_URL": "https://mirror.example/node.tar.gz",
+        })
+        self.assertEqual(template.agent.name, "claude-code")
+        self.assertEqual(template.environment.import_path, "yicloud_opensandbox:YiCloudOpenSandboxEnvironment")
+        self.assertFalse(template.environment.mounts)
+        self.assertEqual(template.agent.env["CC_NODE_DIST_URL"], "https://mirror.example/node.tar.gz")
+        self.assertEqual(template.timeout_multiplier, 3.0)
+        self.assertEqual(template.agent_setup_timeout_multiplier, 20.0)
+        self.assertEqual(template.agent.env["ANTHROPIC_AUTH_TOKEN"], "proxy-secret-123")
+        self.assertEqual(template.agent.env["CC_OPIK_ENABLE_HOOK"], "false")
+        self.assertEqual(template.agent.env["CLAUDE_CODE_DISABLE_AUTOUPDATER"], "1")
+        self.assertEqual(template.agent.env["PIP_INDEX_URL"], "https://pypi.org/simple/")
+        self.assertEqual(template.verifier.env["PIP_INDEX_URL"], "https://pypi.org/simple/")
+        self.assertEqual(template.agent.kwargs["version"], "2.1.90")
+        self.assertEqual(template.agent.env["API_TIMEOUT_MS"], "600000")
+        self.assertEqual(template.agent.env["CLAUDE_CODE_MAX_RETRIES"], "0")
+        self.assertIn("WebSearch", template.agent.kwargs["disallowed_tools"])
+        configured = configure_trial(template, self.request(), Path("/trials"))
+        self.assertEqual(configured.agent.env["ANTHROPIC_AUTH_TOKEN"], "proxy-secret-123")
+        self.assertEqual(configured.agent.env["ANTHROPIC_BASE_URL"], "http://model-one")
+
+    def test_automatic_opensandbox_delivers_cached_claude_and_node(self):
+        with tempfile.TemporaryDirectory() as directory:
+            wheels = Path(directory) / "wheels"
+            wheels.mkdir()
+            (wheels / "node-runtime.tar.gz").touch()
+            claude = Path(directory) / "claude.tgz"
+            claude.touch()
+            host = {
+                "RL_ENVIRONMENT_TYPE": "opensandbox",
+                "AGENT_FLEET_PROXY_AUTH_SECRET": "unit-test-only",
+                "HARBOR_CC_CLAUDE_TGZ_SOURCE": str(claude),
+                "HARBOR_CC_CLAUDE_TGZ_MOUNT_PATH": "/cache/claude.tgz",
+                "HARBOR_CC_PY_WHEEL_DIR_SOURCE": str(wheels),
+                "HARBOR_CC_PY_WHEEL_DIR_MOUNT_PATH": "/cache/wheels",
+                "HARBOR_CC_NODE_DIST_URL": "https://mirror.example/node.tar.gz",
+            }
+            trial = configure_trial(load_trial_template(host), self.request(), Path("/trials"))
+            self.assertEqual(trial.environment.mounts, [
+                {"type": "bind", "source": str(claude), "target": trial.agent.env["CC_OPIK_CLAUDE_TGZ_PATH"],
+                 "read_only": True},
+                {"type": "bind", "source": str(wheels), "target": trial.agent.env["CC_OPIK_PY_WHEEL_DIR"],
+                 "read_only": True},
+            ])
+            self.assertEqual(trial.agent.env["CC_NODE_DIST_URL"], host["HARBOR_CC_NODE_DIST_URL"])
+
+            runfield = load_trial_template(host | {"RL_ENVIRONMENT_TYPE": "runfield"})
+            self.assertFalse(runfield.environment.mounts)
+            self.assertNotIn("CC_NODE_DIST_URL", runfield.agent.env)
+
+    def test_automatic_opensandbox_activates_selected_verifier_bundle(self):
+        with tempfile.TemporaryDirectory() as directory:
+            archive = Path(directory) / "bundle.tar.gz"
+            archive.touch()
+            host = {
+                "RL_ENVIRONMENT_TYPE": "opensandbox", "AGENT_FLEET_PROXY_AUTH_SECRET": "unit-test-only",
+                "VERIFIER_RUNTIME_BUNDLE_ID": "bundle", "VERIFIER_RUNTIME_BUNDLE_ROOT": "/runtime/bundle",
+                "VERIFIER_RUNTIME_BUNDLE_ARCHIVE_SOURCE": str(archive),
+                "VERIFIER_RUNTIME_BUNDLE_ARCHIVE_MOUNT_PATH": "/cache/bundle.tar.gz",
+                "HARBOR_VERIFIER_XDIST_WORKERS": "2",
+            }
+            trial = configure_trial(load_trial_template(host), self.request(), Path("/trials"))
+            self.assertEqual(trial.environment.mounts, [
+                {"type": "bind", "source": str(archive), "target": "/cache/bundle.tar.gz", "read_only": True},
+            ])
+            self.assertEqual(trial.verifier.env, {
+                "HARBOR_VERIFIER_RUNTIME_BUNDLE_ID": "bundle",
+                "HARBOR_VERIFIER_RUNTIME_BUNDLE_ROOT": "/runtime/bundle",
+                "HARBOR_VERIFIER_RUNTIME_BUNDLE_ARCHIVE": "/cache/bundle.tar.gz",
+                "HARBOR_VERIFIER_PYTHON": "/runtime/bundle/bin/python",
+                "PYTEST_XDIST_AUTO_NUM_WORKERS": "2",
+            })
+            self.assertNotIn("HARBOR_VERIFIER_PYTHON", trial.agent.env)
+
+    def test_automatic_opensandbox_delivers_web_mcp_only_when_enabled(self):
+        with tempfile.TemporaryDirectory() as directory:
+            artifact = Path(directory) / "web.pyz"
+            host = {
+                "RL_ENVIRONMENT_TYPE": "opensandbox", "AGENT_FLEET_PROXY_AUTH_SECRET": "unit-test-only",
+                "HARBOR_CC_WEB_MCP_SOURCE": str(artifact), "HARBOR_CC_WEB_MCP_MOUNT_PATH": "/cache/web.pyz",
+                "EXA_API_KEY": "test-search-key",
+            }
+            disabled = load_trial_template(host)
+            self.assertFalse(disabled.environment.mounts)
+            self.assertNotIn("EXA_API_KEY", disabled.agent.env)
+            host["HARBOR_CC_WEB_MCP_ENABLED"] = "1"
+            with self.assertRaisesRegex(ValueError, "HARBOR_CC_WEB_MCP"):
+                load_trial_template(host)
+            artifact.touch()
+            trial = configure_trial(load_trial_template(host), self.request(), Path("/trials"))
+            self.assertEqual(trial.environment.mounts, [
+                {"type": "bind", "source": str(artifact), "target": "/cache/web.pyz", "read_only": True},
+            ])
+            self.assertEqual(trial.agent.env["CC_WEB_MCP_PATH"], "/cache/web.pyz")
+            self.assertEqual(trial.agent.env["EXA_API_KEY"], "test-search-key")
+            self.assertNotIn("EXA_API_KEY", trial.verifier.env)
+
+    def test_build_default_trial_config_supports_runfield(self):
+        template = build_default_trial_config({
+            "RL_AGENT": "claude-code",
+            "RL_ENVIRONMENT_TYPE": "runfield",
+            "AGENT_FLEET_PROXY_AUTH_SECRET": "proxy-secret-rf",
+            "HARBOR_VERIFIER_XDIST_WORKERS": "2",
+            "RL_MAX_TURNS": "128",
+            "RL_ENABLE_SUMMARIZE": "false",
+        })
+        self.assertEqual(template.environment.import_path, "runfield_sandbox:RunfieldSandboxEnvironment")
+        configured = configure_trial(template, self.request() | {"environment_type": "runfield"}, Path("/trials"))
+        self.assertEqual(configured.environment.import_path, "runfield_sandbox:RunfieldSandboxEnvironment")
+        self.assertEqual(configured.verifier.env["PYTEST_XDIST_AUTO_NUM_WORKERS"], "2")
+        self.assertEqual(configured.agent.kwargs["max_turns"], 128)
+        self.assertFalse(configured.agent.kwargs["enable_summarize"])
+
+    def test_benchmark_key_does_not_authorize_rollouts(self):
+        with self.assertRaisesRegex(ValueError, "AGENT_FLEET_PROXY_AUTH_SECRET"):
+            load_trial_template({"RL_ENVIRONMENT_TYPE": "runfield", "API_KEY": "benchmark-only"})
+
+    def test_build_default_trial_config_rejects_unsupported_agent_or_env(self):
+        for env in (
+            {"RL_AGENT": "opencode", "RL_ENVIRONMENT_TYPE": "opensandbox"},
+            {"RL_AGENT": "claude-code", "RL_ENVIRONMENT_TYPE": "docker"},
+        ):
+            with self.subTest(env=env), self.assertRaises(ValueError):
+                build_default_trial_config(env)
+
+    def test_load_trial_template_prefers_explicit_file_and_falls_back_to_default(self):
+        auto = load_trial_template({"AGENT_FLEET_PROXY_AUTH_SECRET": "auto-secret", "RL_ENVIRONMENT_TYPE": "runfield"})
+        self.assertEqual(auto.agent.env["ANTHROPIC_AUTH_TOKEN"], "auto-secret")
+        with tempfile.TemporaryDirectory() as directory:
+            config = Path(directory) / "custom.json"
+            config.write_text(self.template.model_dump_json(context={"redact_sensitive_env": False}))
+            loaded = load_trial_template({"RL_NATIVE_TRIAL_CONFIG": str(config)})
+            self.assertEqual(loaded.agent.env["ANTHROPIC_AUTH_TOKEN"], "unit-test-only")
 
 
 if __name__ == "__main__":

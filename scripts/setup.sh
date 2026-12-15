@@ -8,6 +8,14 @@
 
 set -euo pipefail
 
+case "${1:-}" in
+  --rollout) rollout_setup=1 ;;
+  -h|--help) echo "Usage: ./scripts/setup.sh [--rollout]"; exit 0 ;;
+  "") rollout_setup=0 ;;
+  *) echo "Unknown setup option: $1" >&2; exit 2 ;;
+esac
+if (( $# > 1 )); then echo "Expected only --rollout" >&2; exit 2; fi
+
 info()  { echo -e "\033[1;34m[INFO]\033[0m  $*"; }
 ok()    { echo -e "\033[1;32m[ OK ]\033[0m  $*"; }
 warn()  { echo -e "\033[1;33m[WARN]\033[0m  $*"; }
@@ -97,6 +105,30 @@ if declare -p OPIK_URL >/dev/null 2>&1; then
 fi
 load_existing_setup_config
 
+prepare_harbor_runner() {
+  case "${HARBOR_RUNNER_SETUP:-1}" in
+    1|true|yes)
+      info "Preparing pinned Harbor runner environment..."
+      HARBOR_RUNNER_PYTHON_VERSION="${HARBOR_RUNNER_PYTHON_VERSION:-}" \
+      HARBOR_RUNNER_PYTHON="${HARBOR_RUNNER_PYTHON:-}" \
+        "$SOURCE_REPO_ROOT/Agents/utils/common/Harbor/setup_runner_env.sh"
+      ;;
+    0|false|no)
+      warn "Skipping Harbor runner setup because HARBOR_RUNNER_SETUP=${HARBOR_RUNNER_SETUP}"
+      ;;
+    *)
+      err "HARBOR_RUNNER_SETUP must be 1 or 0"
+      exit 1
+      ;;
+  esac
+}
+
+# Native RL uses prebuilt images on remote sandbox backends.
+if (( rollout_setup )) && [[ "${RL_ENVIRONMENT_TYPE:-${HARBOR_ENVIRONMENT_TYPE:-}}" =~ ^(runfield|opensandbox)$ ]]; then
+  AGENT_FLEET_REQUIRE_DOCKER="${AGENT_FLEET_REQUIRE_DOCKER:-0}"
+  HARBOR_TASK_IMAGE_BUILD_TOOLS_SETUP="${HARBOR_TASK_IMAGE_BUILD_TOOLS_SETUP:-0}"
+fi
+
 # ---- 1. Validate system prerequisites and install managed tools ----
 info "Checking runtime prerequisites..."
 if ! agent_fleet_bootstrap_setup_prerequisites; then
@@ -106,6 +138,12 @@ fi
 ok "Runtime prerequisites ready"
 info "Managed executables: $AGENT_FLEET_BIN_DIR"
 info "Prerequisite downloads: $AGENT_FLEET_CACHE_DIR/downloads"
+
+if (( rollout_setup )); then
+  prepare_harbor_runner
+  ok "Rollout host ready. Configure the sandbox and model proxy before starting the listener."
+  exit 0
+fi
 
 # ---- 2. Gather config (caller env, existing local config, then prompts) ----
 
@@ -406,21 +444,7 @@ if [[ ! -d "$REPO_DIR/skills" ]]; then
 fi
 
 # ---- 8. Prepare the pinned host Harbor runner ----
-case "${HARBOR_RUNNER_SETUP:-1}" in
-  1|true|yes)
-    info "Preparing pinned Harbor runner environment..."
-    HARBOR_RUNNER_PYTHON_VERSION="${HARBOR_RUNNER_PYTHON_VERSION:-}" \
-    HARBOR_RUNNER_PYTHON="${HARBOR_RUNNER_PYTHON:-}" \
-      "$SOURCE_REPO_ROOT/Agents/utils/common/Harbor/setup_runner_env.sh"
-    ;;
-  0|false|no)
-    warn "Skipping Harbor runner setup because HARBOR_RUNNER_SETUP=${HARBOR_RUNNER_SETUP}"
-    ;;
-  *)
-    err "HARBOR_RUNNER_SETUP must be 1 or 0"
-    exit 1
-    ;;
-esac
+prepare_harbor_runner
 
 # ---- 9. Install Pi skills ----
 info "Installing Pi skills..."

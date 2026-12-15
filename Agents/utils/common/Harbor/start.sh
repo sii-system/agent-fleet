@@ -490,9 +490,8 @@ if [[ "$HARBOR_NATIVE_CONCURRENCY" != "0" ]]; then
     echo "[ERROR] HARBOR_NATIVE_CONCURRENCY=1 requires positive HARBOR_N_CONCURRENT" >&2
     exit 2
   fi
-  if [[ "$ROLLOUT" == "1" && ! -f "${RL_NATIVE_TRIAL_CONFIG:-}" ]]; then
-    echo "[ERROR] native rollout requires RL_NATIVE_TRIAL_CONFIG" >&2
-    exit 2
+  if [[ "$ROLLOUT" == "1" ]]; then
+    validate_native_rollout_config || exit 2
   fi
 fi
 

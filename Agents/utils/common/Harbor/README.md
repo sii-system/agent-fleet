@@ -76,21 +76,35 @@ For Claude Code with YiCloud OpenSandbox or Runfield,
 `HARBOR_NATIVE_CONCURRENCY=1` selects one native `TrialQueue` worker per
 submission. The rollout listener queues `/run_trial` requests for this worker.
 
-Set `ROLLOUT=1`, `RL_MAX_CONCURRENT=500`, and `RL_NATIVE_TRIAL_CONFIG` to a
-host-prepared Harbor `TrialConfig` JSON with validated agent settings, cached
-runtime mounts, and verifier configuration. A completed trial's `config.json`
-can serve as the starting point; review paths, secrets/placeholders and runtime
-settings before reuse. Requests override task identity, model endpoint/session
-headers, sampling and budgets on independent copies. They do not change the
-worker's environment. One worker serves one prepared dataset/backend and one
-Opik project. Use a fresh queue after a crash; reconcile unfinished trials and
-sandboxes before restarting. Native retries are disabled.
+For a dedicated rollout host, configure the sandbox provider and export
+`AGENT_FLEET_PROXY_AUTH_SECRET` from the same secret source as the AvaCore
+proxy. The listener uses the model and endpoint from each request. You can
+skip benchmark `API_KEY`, `BASE_URL`, `MODEL` and the interactive setup.
 
-For Runfield, set `RL_ENVIRONMENT_TYPE=runfield` and use a template prepared
-with the Runfield backend. Configure controller access and Toolkit digests as
-for a normal Runfield launch. Omit template image overrides to let each task
-select its own published image digest. Set `PYTEST_XDIST_AUTO_NUM_WORKERS` in
-the template's `verifier.env` to cap pytest-xdist auto workers.
+From the repository root, with `TASK_ROOT` pointing to prepared Harbor tasks
+and `DATASET` matching the training caller's dataset name, run
+
+```bash
+export RL_ENVIRONMENT_TYPE=runfield
+./scripts/setup.sh --rollout
+bash Agents/utils/rl/run_rl_rollout_server.sh --native \
+  --env "$RL_ENVIRONMENT_TYPE" --dataset "$TASK_ROOT" --dataset-name "$DATASET" \
+  --model-prefix anthropic --detach
+```
+
+For Runfield, configure controller access and published Toolkit digests, and
+use tasks with published image digests. For YiCloud OpenSandbox, set
+`RL_ENVIRONMENT_TYPE=opensandbox` before setup and provide its sandbox
+credentials and cached runtime settings. Use `--help` for listener options.
+
+By default the native worker builds a Harbor trial template from the rollout
+settings. Set `HARBOR_VERIFIER_XDIST_WORKERS` to cap pytest-xdist auto workers.
+A supplied `--trial-config` or `RL_NATIVE_TRIAL_CONFIG` JSON takes precedence,
+including its agent credentials and verifier settings. Requests override
+task identity, model endpoint, session headers, sampling and budgets on
+independent copies. One worker serves one dataset, backend and Opik project.
+Native retries are disabled. After a crash, reconcile unfinished trials and
+sandboxes and restart with a fresh queue.
 
 Harbor-side Opik tracing uses the same `track_harbor()` integration as
 `opik harbor run`. Set `OPIK_URL` and `OPIK_PROJECT_NAME`; keep

@@ -47,6 +47,18 @@ class HarborEnvAliasTests(unittest.TestCase):
         for old in ("N_ATTEMPTS", "HARBOR_RUNS", "MAX_RETRIES", "INCLUDE_TASKS"):
             self.assertNotIn(old, env)
 
+    def test_native_opensandbox_exports_selected_runtime_inputs(self) -> None:
+        settings = {"ROLLOUT": "1", "HARBOR_NATIVE_CONCURRENCY": "1", "RL_ENVIRONMENT_TYPE": "opensandbox"}
+        env = self.load_env(**settings, RL_DATASET_NAME="agent-fleet-swe-rebench-v2")
+        bundle = "agent-fleet-swe-rebench-v2-verifier-bundle"
+        self.assertEqual(env["VERIFIER_RUNTIME_BUNDLE_ID"], bundle)
+        self.assertTrue(env["VERIFIER_RUNTIME_BUNDLE_ARCHIVE_SOURCE"].endswith(f"/{bundle}.tar.gz"))
+        self.assertTrue(env["VERIFIER_RUNTIME_BUNDLE_ARCHIVE_MOUNT_PATH"].endswith(f"/{bundle}.tar.gz"))
+        self.assertTrue(env["VERIFIER_RUNTIME_BUNDLE_ROOT"].endswith(f"/{bundle}"))
+        web = self.load_env(**settings, RL_DATASET_NAME="browsecomp", HARBOR_CC_WEB_MCP_ENABLED="1")
+        self.assertEqual(web["EXA_API_KEY"], "anonymous")
+        self.assertEqual(web["VERIFIER_RUNTIME_BUNDLE_ID"], "none")
+
     def test_provider_credentials_use_shared_gateway_for_all_agents(self) -> None:
         # Agent choice and URL normalization are independent; cover each once.
         cases = [(agent, "") for agent in
