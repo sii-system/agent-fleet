@@ -14,6 +14,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from .archive_client import MAX_ARCHIVE_BYTES, RunfieldArchiveClientMixin
+from .lifecycle import _CREATE_FAILURE_STATES, check_start_state, sandbox_ready
 
 API_VERSION = "sandbox-lifecycle/v1alpha1"
 MAX_JSON_RESPONSE_BYTES = 16 << 20
@@ -71,6 +72,7 @@ class RunfieldControllerClient(RunfieldArchiveClientMixin):
         *,
         allow_insecure_http: bool = False,
         request_timeout_sec: int = 15,
+        request_attempts: int = 3,
         transfer_timeout_sec: int = 1800,
         proxy_socket: str | None = None,
     ) -> None:
@@ -114,6 +116,9 @@ class RunfieldControllerClient(RunfieldArchiveClientMixin):
         self.endpoint = f"{parsed.scheme}://{parsed.netloc}"
         self.allow_insecure_http = bool(allow_insecure_http)
         self.request_timeout_sec = request_timeout_sec
+        if type(request_attempts) is not int or not 1 <= request_attempts <= 5:
+            raise ValueError("request_attempts must be between 1 and 5")
+        self.request_attempts = request_attempts
         self.transfer_timeout_sec = transfer_timeout_sec
         self._proxy_socket = proxy_socket or os.environ.get("RUNFIELD_CLIENT_PROXY_SOCKET") or None
         self._username = os.environ.get("RUNFIELD_USER", "")
@@ -270,29 +275,83 @@ class RunfieldControllerClient(RunfieldArchiveClientMixin):
             state.sandboxes[sandbox_id] = sbx
         return record
 
+    async def _check_start_conflict(
+        self, error: Any, sbx: Any, deadline: float, *, refresh: bool
+    ) -> None:
+        error_sandbox = getattr(error, "sandbox", None)
+        record = (
+            getattr(error, "record", None) or getattr(error_sandbox, "record", None) or {}
+        )
+        states = (
+            getattr(error, "sandbox_state", None),
+            record.get("state"),
+            self._handle_state(sbx),
+        )
+        terminal = next((state for state in states if state in _CREATE_FAILURE_STATES), None)
+        if not terminal:
+            return
+        detail = (
+            record.get("last_error")
+            or sbx.record.get("last_error")
+            or getattr(error, "last_error", None)
+            or getattr(error, "detail", None)
+        )
+        remaining = deadline - asyncio.get_running_loop().time()
+        if not detail and refresh and remaining > 0:
+            # A proxy 409 can omit last_error. Reserve time to report the
+            # known terminal state even if the diagnostic status GET stalls.
+            budget = min(self.request_timeout_sec, remaining / 2)
+            try:
+                async with asyncio.timeout(budget):
+                    await sbx.refresh(timeout_seconds=budget)
+            except (self._load_sdk_error(), TimeoutError):
+                pass
+            detail = sbx.record.get("last_error")
+        check_start_state(terminal, {"sandbox_id": sbx.sandbox_id, "last_error": detail})
+
     async def wait_sandbox_ready(
         self, sandbox_id: str, *, timeout_sec: float
     ) -> dict[str, Any]:
         """Wait for Sandbox readiness through the SDK proxy."""
         sdk_error_cls = self._load_sdk_error()
-        _, sbx, _ = await self._resolve_sandbox(
-            sandbox_id, timeout_sec=self.request_timeout_sec
-        )
+        timeout_message = f"Runfield Sandbox wait deadline exceeded: {sandbox_id}"
         try:
-            await sbx.wait_ready(timeout_seconds=timeout_sec)
+            async with asyncio.timeout(timeout_sec) as deadline:
+                _, sbx, _ = await self._resolve_sandbox(
+                    sandbox_id, timeout_sec=min(timeout_sec, self.request_timeout_sec)
+                )
+                delay = 0.1
+                refresh = False
+                while True:
+                    try:
+                        if refresh:
+                            await sbx.refresh(timeout_seconds=self.request_timeout_sec)
+                        else:
+                            await sbx.wait_ready(timeout_seconds=timeout_sec)
+                    except sdk_error_cls as error:
+                        if error.code != "state_conflict":
+                            raise
+                        # A proxy conflict can carry the actual state only on the
+                        # error, leaving the handle at its accepted snapshot.
+                        await self._check_start_conflict(
+                            error, sbx, deadline.when(), refresh=not refresh
+                        )
+                        if not refresh:
+                            refresh = True
+                            continue
+                    else:
+                        record = dict(sbx.record)
+                        if sandbox_ready(record):
+                            return record
+                        refresh = False
+                    await asyncio.sleep(delay)
+                    delay = min(delay * 2, 1.0)
+        except TimeoutError as error:
+            raise TimeoutError(timeout_message) from error
         except sdk_error_cls as error:
-            code = getattr(error, "code", None)
-            if code == "timeout":
-                raise TimeoutError(
-                    f"Runfield Sandbox wait deadline exceeded: {sandbox_id}"
-                ) from error
-            if code == "state_conflict":
-                terminal_state = self._handle_state(sbx)
-                raise RuntimeError(
-                    f"Runfield Sandbox entered terminal state {terminal_state}"
-                ) from error
+            if error.code == "timeout":
+                raise TimeoutError(timeout_message) from error
             raise self._translate_sdk_error(error) from error
-        return dict(sbx.record)
 
     async def sandbox_status(self, sandbox_id: str) -> dict[str, Any]:
         """Refresh and return the latest Sandbox record snapshot."""
@@ -372,29 +431,50 @@ class RunfieldControllerClient(RunfieldArchiveClientMixin):
     ) -> tuple[dict[str, Any], bytes, bytes]:
         """Wait for execution completion and collect bounded stdout and stderr."""
         sdk_error_cls = self._load_sdk_error()
-        _, sbx, _ = await self._resolve_sandbox(
-            sandbox_id, timeout_sec=self.request_timeout_sec
-        )
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout_sec
+        timeout_message = f"Runfield execution wait deadline exceeded: {execution_id}"
         try:
-            res = await sbx.wait_execution(
-                execution_id,
-                output_limit_bytes=output_limit_bytes,
-                include_output=True,
-                cancel_on_disconnect=False,
-                timeout_seconds=timeout_sec,
-            )
+            async with asyncio.timeout_at(deadline):
+                _, sbx, _ = await self._resolve_sandbox(
+                    sandbox_id, timeout_sec=min(timeout_sec, self.request_timeout_sec)
+                )
+                # Only reattach the read-only wait. A disconnect leaves the
+                # original execution running and must never replay the command.
+                attempt = 0
+                while True:
+                    attempt += 1
+                    remaining = deadline - loop.time()
+                    if remaining <= 0:
+                        raise TimeoutError
+                    try:
+                        res = await sbx.wait_execution(
+                            execution_id,
+                            output_limit_bytes=output_limit_bytes,
+                            include_output=True,
+                            cancel_on_disconnect=False,
+                            timeout_seconds=remaining,
+                        )
+                        return dict(res.execution), res.stdout, res.stderr
+                    except sdk_error_cls as error:
+                        if (
+                            error.code != "dependency_unavailable"
+                            or getattr(error, "http_status", None) not in (None, 503)
+                            or attempt >= self.request_attempts
+                        ):
+                            raise
+                        await asyncio.sleep(0.5 * 2 ** (attempt - 1))
+        except TimeoutError as error:
+            raise TimeoutError(timeout_message) from error
         except sdk_error_cls as error:
             code = getattr(error, "code", None)
             if code == "timeout":
-                raise TimeoutError(
-                    f"Runfield execution wait deadline exceeded: {execution_id}"
-                ) from error
+                raise TimeoutError(timeout_message) from error
             if code == "resource_limit_exceeded":
                 raise RuntimeError(
                     "Runfield execution output was truncated or exceeded limit"
                 ) from error
             raise self._translate_sdk_error(error) from error
-        return dict(res.execution), res.stdout, res.stderr
 
     async def execution_status(
         self, sandbox_id: str, execution_id: str

@@ -141,6 +141,11 @@ class QueueGateTest(unittest.TestCase):
         self.assertFalse(gate.evaluate(self.summary, queue=self.queue, expected_trials=3).passed)
         self.assertFalse(gate.evaluate(self.summary, queue=self.queue, harbor_status=1).passed)
 
+    def test_queue_rejects_nonfinite_rewards(self):
+        self.done.write_text(self.first + "2\tsecond\tnan\t\t/result.json\n")
+        with self.assertRaisesRegex(ValueError, "invalid worker reward"):
+            gate.evaluate(self.summary, queue=self.queue)
+
     def test_worker_exceptions_and_failed_jobs_are_harness_errors(self):
         self.done.write_text("1\tfix-git\t\tCancelledError\t/result.json\n")
         self.failed.write_text("2\tsecond\t1\n")

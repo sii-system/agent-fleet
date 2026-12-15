@@ -10,6 +10,8 @@ from urllib.parse import urlparse
 
 from ..oci import digest_bytes
 
+DEFAULT_DOCKERHUB_MIRROR_PREFIX = "m.daocloud.io/docker.io"
+
 FROM_LINE = re.compile(
     r"^(?P<prefix>\s*FROM(?:\s+--platform=\S+)?\s+)"
     r"(?P<image>\S+)(?P<suffix>.*)$",

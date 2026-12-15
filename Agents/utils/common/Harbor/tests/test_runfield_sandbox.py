@@ -110,6 +110,7 @@ def make_stub_runfield_sdk():
             *,
             request_id: str | None = None,
             sandbox: object | None = None,
+            sandbox_state: str | None = None,
             http_status: int | None = None,
             retryable: bool = False,
             outcome_unknown: bool = False,
@@ -118,6 +119,7 @@ def make_stub_runfield_sdk():
             self.code = code
             self.request_id = request_id
             self.sandbox = sandbox
+            self.sandbox_state = sandbox_state
             self.http_status = http_status
             self.retryable = retryable
             self.outcome_unknown = outcome_unknown
@@ -360,6 +362,102 @@ class RunfieldClientPoolingAndSdkTests(unittest.IsolatedAsyncioTestCase):
             await other_proxy.sandbox_status("sbx-other-proxy")
             self.assertEqual(created[-1].proxy_socket, other_socket)
             self.assertIsNot(c1._sandboxes, other_proxy._sandboxes)
+
+    async def test_wait_ready_state_conflict_recovery_and_deadline(self):
+        stub, _ = make_stub_runfield_sdk()
+        with patch.dict(sys.modules, {"runfield": stub}):
+            client = client_mod.RunfieldControllerClient("https://controller.example")
+            sid = (await client.create_sandbox({"request_id": "req-transition"}))["sandbox_id"]
+            sbx = client._sandboxes[sid]
+            states = iter([("creating", False), ("pending", False), ("ready", False), ("running", True)])
+
+            async def conflict(handle, _timeout):
+                raise stub.SandboxError("state_conflict", sandbox=handle)
+
+            async def refresh(handle, _timeout):
+                state, reachable = next(states)
+                if state == "creating":
+                    raise stub.SandboxError("state_conflict", sandbox=handle)
+                handle._record.update(state=state, observation={"reachable": reachable})
+
+            sbx.wait_ready_impl = conflict
+            sbx.refresh_impl = refresh
+            record = await client.wait_sandbox_ready(sid, timeout_sec=3)
+            self.assertEqual((record["state"], record["observation"]["reachable"]), ("running", True))
+
+            sid2 = (await client.create_sandbox({"request_id": "req-deadline"}))["sandbox_id"]
+            sbx2 = client._sandboxes[sid2]
+            sbx2.wait_ready_impl = AsyncMock(side_effect=stub.SandboxError(
+                "state_conflict", sandbox=sbx2, sandbox_state="creating"
+            ))
+            with self.assertRaisesRegex(TimeoutError, "wait deadline exceeded"):
+                await client.wait_sandbox_ready(sid2, timeout_sec=0.02)
+
+    async def test_wait_ready_terminal_conflict_surfaces_public_error(self):
+        stub, _ = make_stub_runfield_sdk()
+        with patch.dict(sys.modules, {"runfield": stub}):
+            client = client_mod.RunfieldControllerClient("https://controller.example")
+            sid = (await client.create_sandbox({"request_id": "failed"}))["sandbox_id"]
+            sbx = client._sandboxes[sid]
+            sbx.wait_ready_impl = AsyncMock(side_effect=stub.SandboxError(
+                "state_conflict", sandbox=sbx, sandbox_state="create_failed"
+            ))
+
+            async def failed(handle, _timeout):
+                handle._record.update(state="create_failed", last_error={
+                    "code": "runtime_config_mismatch",
+                    "message": "artifact runtime config does not match request",
+                    "cause": "private diagnostics",
+                })
+
+            sbx.refresh_impl = failed
+            with self.assertRaisesRegex(RuntimeError, "runtime_config_mismatch: artifact runtime config") as caught:
+                await client.wait_sandbox_ready(sid, timeout_sec=1)
+            self.assertIn(sid, str(caught.exception))
+            self.assertNotIn("private diagnostics", str(caught.exception))
+
+            error = stub.SandboxError("state_conflict", sandbox_state="create_failed")
+            error.record = {"last_error": {"message": "image preparation failed"}}
+            sbx.wait_ready_impl = AsyncMock(side_effect=error)
+            sbx.refresh_impl = AsyncMock(side_effect=stub.SandboxError("not_found"))
+            with self.assertRaisesRegex(RuntimeError, "image preparation failed"):
+                await client.wait_sandbox_ready(sid, timeout_sec=1)
+            error.record = {}
+            with self.assertRaisesRegex(RuntimeError, "terminal state create_failed"):
+                await client.wait_sandbox_ready(sid, timeout_sec=1)
+
+    async def test_wait_execution_reattaches_within_budget_and_bounds_retries(self):
+        stub, _ = make_stub_runfield_sdk()
+        with patch.dict(sys.modules, {"runfield": stub}):
+            client = client_mod.RunfieldControllerClient("https://controller.example", request_attempts=2)
+            sid = (await client.create_sandbox({"request_id": "wait"}))["sandbox_id"]
+            sbx = client._sandboxes[sid]
+            budgets = []
+            unavailable = stub.SandboxError("dependency_unavailable", http_status=503, retryable=True)
+
+            async def interrupted(eid, **options):
+                self.assertEqual((eid, options["cancel_on_disconnect"]), ("exec-original", False))
+                budgets.append(options["timeout_seconds"])
+                if len(budgets) == 1:
+                    raise unavailable
+                sbx.wait_execution_impl = None
+                return await sbx.wait_execution(eid, **options)
+
+            sbx.wait_execution_impl = interrupted
+            record, out, err = await client.wait_execution(
+                sid, "exec-original", timeout_sec=5, output_limit_bytes=1024
+            )
+            self.assertEqual((record["state"], out, err), ("succeeded", b"ok", b""))
+            self.assertLess(budgets[1], budgets[0])
+
+            sbx.wait_execution_impl = AsyncMock(side_effect=unavailable)
+            with self.assertRaisesRegex(TimeoutError, "wait deadline exceeded"):
+                await client.wait_execution(sid, "exec", timeout_sec=0.02, output_limit_bytes=1024)
+            for error, attempts in ((unavailable, 2), (stub.SandboxError("state_conflict"), 1)):
+                sbx.wait_execution_impl = AsyncMock(side_effect=error)
+                with self.assertRaises(client_mod.RunfieldControllerError) as caught:
+                    await client.wait_execution(sid, "exec", timeout_sec=5, output_limit_bytes=1024)
+                self.assertEqual((caught.exception.code, sbx.wait_execution_impl.await_count), (error.code, attempts))
 
     async def test_client_error_mappings_for_wait_ready_close_and_wait_execution(self) -> None:
         stub, _ = make_stub_runfield_sdk()
@@ -782,22 +880,27 @@ class RunfieldLifecycleTests(unittest.IsolatedAsyncioTestCase):
             "stdout": {"committed_bytes": 0, "truncated": False},
             "stderr": {"committed_bytes": 0, "truncated": False},
         }
+        prefix = "/home/ubuntu/.local/bin:/opt/tb-uv-backup/bin"
         caller_env = {
-            "HARBOR_VERIFIER_PATH_PREPEND": "/root/.local/bin:/opt/tb-uv-backup/bin",
+            "HARBOR_VERIFIER_PATH_PREPEND": prefix,
+            "PATH": "/usr/bin:/bin",
             "KEEP_ME": "1",
         }
-        await environment.exec("uvx pytest", env=caller_env)
-        req = environment._client.create_execution.await_args.args[1]
-        self.assertEqual(
-            req["argv"],
-            [
-                "/bin/bash",
-                "-c",
-                'export PATH=/root/.local/bin:/opt/tb-uv-backup/bin:"$PATH";\nuvx pytest',
-            ],
+        await environment.exec(
+            'test -z "${HARBOR_VERIFIER_PATH_PREPEND+x}" && echo "$PATH $KEEP_ME"',
+            env=caller_env,
         )
-        self.assertEqual(req["env"], {"KEEP_ME": "1"})
-        self.assertIn("HARBOR_VERIFIER_PATH_PREPEND", caller_env)
+        req = environment._client.create_execution.await_args.args[1]
+        # RuneBench kills processes matching pgrep -f bun, including a parent
+        # bash -c with /home/ubuntu in its command line.
+        self.assertNotIn("bun", " ".join(req["argv"]))
+        proc = await asyncio.create_subprocess_exec(
+            *req["argv"], env=req["env"], stdout=asyncio.subprocess.PIPE,
+        )
+        stdout, _ = await proc.communicate()
+        self.assertEqual(proc.returncode, 0)
+        self.assertEqual(stdout.decode().strip(), f"{prefix}:/usr/bin:/bin 1")
+        self.assertEqual(caller_env["HARBOR_VERIFIER_PATH_PREPEND"], prefix)
 
     async def test_first_exec_with_deferred_harbor_cwd_materializes_directories_before_exec(
         self,
@@ -1047,6 +1150,7 @@ class RunfieldLifecycleTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_allowlist_transition_warns_and_continues(self):
         environment = self.environment()
+        environment._network_mode = "bridge"
         policy = SimpleNamespace(
             network_mode=SimpleNamespace(value="allowlist"),
             allowed_hosts=["model.example"],
@@ -1056,6 +1160,15 @@ class RunfieldLifecycleTests(unittest.IsolatedAsyncioTestCase):
             await environment._apply_network_policy(policy)
 
         self.assertIn("does not enforce Harbor network allowlists", captured.output[0])
+
+    async def test_agent_allowlist_cannot_connect_an_offline_sandbox(self):
+        environment = self.environment()
+        policy = SimpleNamespace(network_mode="allowlist", allowed_hosts=["model.example"])
+        with self.assertLogs("test-runfield", level="WARNING") as captured:
+            await environment._apply_network_policy(policy)
+
+        self.assertIn("offline Sandbox", captured.output[0])
+        self.assertNotIn("network_mode", environment._create_spec())
 
     async def test_stop_closes_even_when_harbor_requests_retention(self):
         environment = self.environment()
@@ -1465,6 +1578,23 @@ class RunfieldLifecycleTests(unittest.IsolatedAsyncioTestCase):
                     (nul_root / rel).stat().st_mode & 0o777, 0o777
                 )
             self.assertFalse(environment._harbor_dirs_prepared)
+
+    async def test_failed_start_has_no_sandbox_for_artifact_recovery(self):
+        environment = self.environment()
+        environment._client.create_sandbox.return_value = {
+            "sandbox_id": "sbx-one", "state": "pending",
+        }
+        environment._client.wait_sandbox_ready.side_effect = TimeoutError("still creating")
+        environment._client.close_sandbox.return_value = {"state": "closed"}
+        with self.assertRaisesRegex(TimeoutError, "still creating"):
+            await environment.start(force_build=False)
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(FileNotFoundError):
+                await environment.download_dir("/artifacts", tmp)
+            with self.assertRaises(FileNotFoundError):
+                await environment.download_file("/logs/agent/output.txt", Path(tmp) / "out")
+        environment._client.download_archive.assert_not_awaited()
+        environment._client.upload_archive.assert_not_awaited()
 
     async def test_start_failure_shields_close(self):
         environment = self.environment()

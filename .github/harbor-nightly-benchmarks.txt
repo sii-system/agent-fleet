@@ -1,3 +1,5 @@
+# Full replay catalog. Use runfield_nightly_catalog.py --list --backend BACKEND
+# for random selection on either backend, including verifier exclusions.
 # Built-in Harbor aliases. Terminal-Bench is covered by the dedicated E2E
 # nightly and is intentionally excluded here.
 seta

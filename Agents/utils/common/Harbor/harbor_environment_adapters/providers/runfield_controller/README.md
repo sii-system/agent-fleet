@@ -104,21 +104,25 @@ Harbor logs a warning when a task specifies its own resource limits.
 Create and exec preserve the image's OCI working directory unless Harbor
 supplies a working directory for the command.
 
-Initial networking selects `bridge` for public-network tasks and `none`
-otherwise. Network allowlists are a temporary compatibility path: requested
-allowlists produce a warning and remain on the public bridge. Dynamic egress
-restriction is not enforced. Tasks requiring that isolation must not rely on
-these advertised compatibility flags.
+The environment baseline selects `bridge` for public networking and `none`
+otherwise. Runfield keeps that network for the lifetime of the Sandbox.
+Phase allowlists produce a warning. A public bridge cannot restrict egress
+to the listed hosts, and an offline Sandbox cannot reach even a listed
+model gateway. Tasks requiring dynamic isolation must not rely on the
+advertised compatibility flags.
 
 ## Lifecycle and ownership
 
 `start()` validates the definition, submits `create_sandbox` (`wait_until=accepted`)
 with a deterministic request ID, records the returned Sandbox ID immediately,
-waits for `ready` with a reachable owning Node via `wait_sandbox_ready` (zero
-Python polling sleep when using `sandbox-client-proxy`), and then uploads
-optional task environment files and read-only inputs. Admission control, batch
-state polling and retryable backoff are owned by `sandbox-client-proxy` and
-`sii-runfield` rather than adapter-private semaphores or loops. Harbor output
+waits for a reachable owning Node via `wait_sandbox_ready`, and then uploads
+optional task environment files and read-only inputs. The SDK proxy owns
+admission control and the normal blocking wait. On `state_conflict`, the
+adapter checks the reported state, refreshes stale handles and retries
+transitional states with bounded backoff within the original deadline. Terminal
+failures include the sandbox ID and public `last_error` code and message when
+available. A state-only conflict gets one bounded status read for diagnostics.
+Harbor output
 directory creation (`/logs/agent`, `/logs/verifier`, `/logs/artifacts`,
 `/artifacts`) is deferred out of `start()` so high-concurrency startup bursts
 issue zero empty-directory `PUT /archive` RPCs: the first `exec()` under an
@@ -156,8 +160,13 @@ Harbor commands run under root without a login shell:
 Execution uses two-phase submission (`create_execution` followed by
 `wait_execution`, skipping the wait RPC when an accepted record is already
 terminal with zero committed bytes and no truncation). It does not provide
-realtime streaming; the output callback receives completed output. Truncated
+realtime streaming. The output callback receives completed output. Truncated
 streams and `recovery_required` are reported as errors.
+
+A `dependency_unavailable` wait failure reattaches to the same execution
+with exponential backoff under the original deadline. The `request_attempts`
+constructor option bounds total wait attempts (default 3, maximum 5).
+The adapter never resubmits the command.
 
 On wait timeout or caller cancellation, `_abort_execution_on_wait_exit` first
 attempts single-execution `cancel_execution`. When the execution transitions to
@@ -182,13 +191,15 @@ chmod, mkdir, pwd or cleanup commands inside the task image.
 
 Uploads have Docker archive-copy semantics: an error can leave partial writes,
 and uploads are never transparently retried. Downloads are bounded, validated
-and staged on the host before committing local output. Unsafe archive paths,
-escaping links and special files are rejected.
+and staged on the host before committing local output. Directory downloads
+skip absolute symlinks and warn with the count so other files remain available.
+The adapter never follows these links. Unsafe member paths, escaping relative
+links and absolute hardlinks still fail validation.
 
 For `download_dir("/", ...)` only, Moby's `/` and `/path` archive names and
 root-relative hardlink targets are rebased into local staging. Other downloads
-still reject absolute member names. Traversal and absolute symlink targets
-remain rejected, including in root exports.
+still reject absolute member names. Root exports reject absolute symlink
+targets. All transfers reject traversal.
 
 ## Source layout and validation
 

@@ -100,6 +100,7 @@ from .build_engine import (
     validate_download_source_url,
     validate_github_mirror_url,
 )
+from .build_engine.base_images import DEFAULT_DOCKERHUB_MIRROR_PREFIX
 from .build_engine.frontend import FrontendBuildError
 from .oci import (
     DOCKER_CONFIG,
@@ -277,7 +278,7 @@ def parse_args(argv: Iterable[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--dockerhub-mirror-prefix",
         default=os.environ.get(
-            "HARBOR_TASK_IMAGE_DOCKERHUB_MIRROR_PREFIX", "m.daocloud.io/docker.io"
+            "HARBOR_TASK_IMAGE_DOCKERHUB_MIRROR_PREFIX", DEFAULT_DOCKERHUB_MIRROR_PREFIX
         ),
     )
     parser.add_argument(

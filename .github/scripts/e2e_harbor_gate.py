@@ -12,6 +12,7 @@ reward 0 are model outcomes and must not fail CI.
 from __future__ import annotations
 
 import argparse
+import math
 import os
 import re
 import sys
@@ -90,7 +91,10 @@ def queue_results(fields: dict[str, str], queue: Path) -> dict[str, int]:
                 if kind == "done" and parts[3] == "CancelledError":
                     cancelled += 1
             else:
-                rewards[str(float(parts[2]))] += 1
+                reward = float(parts[2])
+                if not math.isfinite(reward):
+                    raise ValueError("invalid worker reward")
+                rewards[str(reward)] += 1
 
     fields.update(status="complete", completed=str(len(seen)), errored=str(errors),
                   cancelled=str(cancelled))

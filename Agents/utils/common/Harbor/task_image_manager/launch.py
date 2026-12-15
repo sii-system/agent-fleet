@@ -39,6 +39,10 @@ def task_image_ref(config: Mapping[str, str]) -> str:
         (task / "environment" / name).is_file()
         for name in ("Dockerfile", "docker-compose.yaml", "docker-compose.yml")
     )
+    # Even an upstream digest cannot boot on Runfield until the registry
+    # has converted it. Keep task.toml intact for hashing and file uploads.
+    if config.get("HARBOR_TASK_IMAGE_REGISTRY_TYPE", "").strip().lower() == "runfield":
+        return ""
     if require_prebuilt and has_local_definition:
         # Resolve the prebuilt digest in the configured task registry.
         return ""

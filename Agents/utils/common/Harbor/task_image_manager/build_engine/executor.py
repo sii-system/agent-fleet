@@ -3,11 +3,29 @@
 from __future__ import annotations
 
 import os
+import re
 import signal
 import subprocess
+import time
 from pathlib import Path
 
 DEFAULT_PLATFORM = "linux/amd64"
+
+
+def _transient_hub_failure(log_path: Path) -> bool:
+    """Match the final BuildKit failure, ignoring earlier recovered progress errors."""
+    with log_path.open("rb") as log:
+        log.seek(max(0, log_path.stat().st_size - 16384))
+        lines = log.read().splitlines()
+    return bool(lines and re.search(
+        rb'^ERROR: failed to (?:build: failed to )?solve: .*'
+        rb'(?:failed to do request: (?:Head|Get) "https://registry-1\.docker\.io/v2/|'
+        rb'httpReadSeeker: .*Get "https://production\.(?:cloudfront|cloudflare)\.docker\.com/)'
+        rb'[^"]+": '
+        rb'.*(?:connection reset by peer|i/o timeout|TLS handshake timeout|'
+        rb'context deadline exceeded|DeadlineExceeded)$',
+        lines[-1],
+    ))
 
 
 def run_build(
@@ -29,7 +47,7 @@ def run_build(
     child_env.update(build_args)
     log_path.parent.mkdir(parents=True, exist_ok=True)
 
-    def execute(command: list[str], log_handle, operation: str, timeout: float) -> None:
+    def execute(command: list[str], log_handle, timeout: float) -> int:
         process = subprocess.Popen(
             command,
             stdin=subprocess.DEVNULL,
@@ -59,15 +77,12 @@ def run_build(
         except subprocess.TimeoutExpired as exc:
             terminate_process_group()
             raise RuntimeError(
-                f"timed out {operation} after {timeout:g}s; see {log_path}"
+                f"timed out building task image after {timeout:g}s; see {log_path}"
             ) from exc
         except BaseException:
             terminate_process_group()
             raise
-        if return_code != 0:
-            raise RuntimeError(
-                f"{operation} failed with exit code {return_code}; see {log_path}"
-            )
+        return return_code
 
     buildx_available = (
         subprocess.run(
@@ -110,4 +125,17 @@ def run_build(
         if target:
             command.append(f"--target={target}")
         command.append(str(environment_dir))
-        execute(command, log_handle, "building task image", timeout_sec)
+        deadline = time.monotonic() + timeout_sec
+        code = execute(command, log_handle, timeout_sec)
+        # Retry only the build, before publication, with the same inputs and
+        # cache. Never include signed Docker Hub URLs in the retry message.
+        if code > 0 and _transient_hub_failure(log_path) and deadline - time.monotonic() > 2:
+            time.sleep(2)
+            remaining = deadline - time.monotonic()
+            if remaining > 0:
+                print("Retrying build after transient Docker Hub error", file=log_handle, flush=True)
+                code = execute(command, log_handle, remaining)
+        if code != 0:
+            raise RuntimeError(
+                f"building task image failed with exit code {code}; see {log_path}"
+            )

@@ -6,8 +6,33 @@ import asyncio
 import hashlib
 from typing import Any
 
-_CREATE_FAILURE_STATES = {"create_failed", "recovery_required", "closed", "exited"}
+_CREATE_FAILURE_STATES = {
+    "create_failed", "recovery_required", "closed", "exited",
+    "failed", "deleted", "stopped", "error", "terminated",
+}
 _CLOSE_TERMINAL_STATES = {"closed", "create_failed"}
+
+
+def check_start_state(state: str | None, record: dict[str, Any]) -> None:
+    if state in _CREATE_FAILURE_STATES:
+        message = f"Runfield Sandbox entered terminal state {state}"
+        if sandbox_id := record.get("sandbox_id"):
+            message += f" (sandbox_id={sandbox_id})"
+        # Only expose the public ErrorDetail fields, never the entire snapshot.
+        detail = record.get("last_error")
+        if isinstance(detail, dict):
+            for key in ("code", "message"):
+                value = detail.get(key)
+                if isinstance(value, str) and value.strip():
+                    message += ": " + " ".join(value.split())[:512]
+        raise RuntimeError(message)
+
+
+def sandbox_ready(record: dict[str, Any]) -> bool:
+    state = record.get("state")
+    check_start_state(state, record)
+    observation = record.get("observation") or {}
+    return state in {"ready", "running"} and observation.get("reachable") is True
 
 
 class RunfieldLifecycleMixin:
@@ -60,32 +85,12 @@ class RunfieldLifecycleMixin:
             if not isinstance(sandbox_id, str) or not sandbox_id:
                 raise RuntimeError("Runfield Controller returned no sandbox identity")
             self._sandbox_id = sandbox_id
-            if record.get("state") in _CREATE_FAILURE_STATES:
-                raise RuntimeError(
-                    "Runfield Sandbox entered terminal state "
-                    f"{record.get('state')}"
-                )
-            observation = record.get("observation") or {}
-            if (
-                record.get("state") != "ready"
-                or observation.get("reachable") is not True
-            ):
+            if not sandbox_ready(record):
                 record = await self._client.wait_sandbox_ready(
                     sandbox_id, timeout_sec=self._ready_timeout_sec
                 )
-            if record.get("state") in _CREATE_FAILURE_STATES:
-                raise RuntimeError(
-                    "Runfield Sandbox entered terminal state "
-                    f"{record.get('state')}"
-                )
-            observation = record.get("observation") or {}
-            if (
-                record.get("state") != "ready"
-                or observation.get("reachable") is not True
-            ):
-                raise RuntimeError(
-                    "Runfield Sandbox is ready but owning Node is unreachable"
-                )
+                if not sandbox_ready(record):
+                    raise RuntimeError("Runfield Sandbox did not become reachable")
             self._harbor_dirs_prepared = False
             await self._upload_environment_dir_after_start()
             await self._materialize_read_only_mounts()
