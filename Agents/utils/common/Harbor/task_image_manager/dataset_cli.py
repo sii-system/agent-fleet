@@ -245,7 +245,7 @@ def periodic_gc(args, run_dir: Path):
 
     thread = None
     try:
-        if not args.dry_run:
+        if not args.dry_run and not args.task_args.require_prebuilt:
             prune()
             if args.gc_interval_sec:
                 thread = threading.Thread(target=loop, name="image-cache-gc")
@@ -295,7 +295,7 @@ def run(args) -> int:
     task_args = args.task_args
     if not task_args.registry:
         raise ValueError("--registry or YICLOUD_HARBOR_HOST is required")
-    if not args.dry_run:
+    if not args.dry_run and not task_args.require_prebuilt:
         if not task_args.docker_config.is_file():
             raise ValueError("Docker config not found")
         subprocess.run(

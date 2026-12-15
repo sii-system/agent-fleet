@@ -231,16 +231,41 @@ def _build_web_mcp_config(server_path: str, instruction: str = "") -> str:
     )
 
 
+# Runfield supplies uv with the verifier tools, but task Python may lack pip.
+# Keep hook dependencies separate from the environment under test.
+_RUNFIELD_HOOK_VENV = "$HOME/.local/share/agent-fleet/opik-hook"
+
+
+def _runfield_hook_bootstrap() -> str:
+    uv = Path(os.environ.get("HARBOR_VERIFIER_UV_BIN_DIR_MOUNT_PATH") or "/opt/tb-uv-backup/bin") / "uv"
+    return (
+        f"uv={shlex.quote(str(uv))}; "
+        f'venv_dir="{_RUNFIELD_HOOK_VENV}"; '
+        'if [ -x "$uv" ] && ! "$py_bin" -m pip --version >/dev/null 2>&1; then '
+        # uv may interpret python3.12 as a version request instead of a PATH entry.
+        'interpreter="$("$py_bin" -c \'import sys; print(sys.executable)\')"; '
+        '"$uv" venv --no-project --no-python-downloads --python "$interpreter" "$venv_dir"; '
+        '"$uv" pip install --python "$venv_dir/bin/python" opik uuid6 socksio; '
+        '"$venv_dir/bin/python" -c "import opik, uuid6, socksio"; '
+        "exit 0; fi; "
+    )
+
+
 def _build_hook_settings_json(hook_path: str) -> str:
+    runfield_python = (
+        f'"{_RUNFIELD_HOOK_VENV}/bin/python" '
+        if os.environ.get("HARBOR_BACKEND_PREINSTALLED_AGENTS") == "1" else ""
+    )
+
     def hook_command(event: str, extra_args: str = "") -> str:
         return (
-        "for py in /opt/python3.12-runtime/bin/python3.12 python3.12 python3; do "
-        "([ -x \"$py\" ] || command -v \"$py\" >/dev/null 2>&1) || continue; "
-        "\"$py\" - <<'PY' >/dev/null 2>&1 || continue\n"
-        "import opik, uuid6, socksio\n"
-        "PY\n"
+            f"for py in {runfield_python}/opt/python3.12-runtime/bin/python3.12 python3.12 python3; do "
+            "([ -x \"$py\" ] || command -v \"$py\" >/dev/null 2>&1) || continue; "
+            "\"$py\" - <<'PY' >/dev/null 2>&1 || continue\n"
+            "import opik, uuid6, socksio\n"
+            "PY\n"
             f"exec \"$py\" {shlex.quote(hook_path)} {event}{extra_args}; "
-        "done; "
+            "done; "
             f"exec python3 {shlex.quote(hook_path)} {event}{extra_args}"
         )
 
@@ -679,6 +704,7 @@ def _patch_claude_code_realtime_hooks() -> None:
                 "PY\n"
                 "); "
                 "if [ -z \"$missing\" ]; then exit 0; fi; "
+                f"{_runfield_hook_bootstrap() if shared_runtime_activated else ''}"
                 "pip_opts=\"\"; "
                 "if [ -d \"$wheel_dir\" ]; then "
                 "pip_opts=\"--no-index --find-links $wheel_dir\"; "

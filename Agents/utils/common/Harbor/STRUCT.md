@@ -326,7 +326,12 @@ old exported defaults. Rollout and Fixer verification force one attempt.
 and `OPIK_BASE` are derived for tracing-hook compatibility and dashboard
 links; supplied values no longer select separate endpoints. Move any endpoint
 configuration to `OPIK_URL`. An empty `OPIK_URL` still disables tracing.
+
+| Variable | Meaning |
+| --- | --- |
 | `HARBOR_FORCE_BUILD` | Build task images locally instead of using prebuilt images |
+| `HARBOR_TASK_IMAGE_REQUIRE_PREBUILT` | Resolve a prebuilt task image and fail on a cache miss without invoking Docker |
+| `HARBOR_TASK_IMAGE_REGISTRY_TYPE` | Artifact catalog API: `harbor` (default) or `runfield` |
 | `HARBOR_TIMEOUT_MULTIPLIER` | General Harbor timeout multiplier |
 | `HARBOR_AGENT_TIMEOUT_MULTIPLIER` | Agent execution timeout override |
 | `HARBOR_AGENT_SETUP_TIMEOUT_MULTIPLIER` | Agent setup timeout multiplier |

@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.error import HTTPError
-from urllib.parse import quote
+from urllib.parse import quote, urlencode
 from urllib.request import HTTPSHandler, ProxyHandler, Request, build_opener
 
 from .oci import DOCKER_MANIFEST, normalize_oci_image_config
@@ -341,10 +341,33 @@ class SkopeoPublisher:
 class RegistryClient:
     """Task-scoped read client; publishing is intentionally delegated to skopeo."""
 
-    def __init__(self, target: RegistryTarget, publisher: SkopeoPublisher) -> None:
+    def __init__(
+        self,
+        target: RegistryTarget,
+        publisher: SkopeoPublisher,
+        registry_type: str | None = None,
+    ) -> None:
         self.target = target
         self.publisher = publisher
+        self.registry_type = (
+            registry_type
+            or os.environ.get("HARBOR_TASK_IMAGE_REGISTRY_TYPE", "harbor")
+        ).strip().lower()
+        if self.registry_type not in {"harbor", "runfield"}:
+            raise ValueError(
+                "HARBOR_TASK_IMAGE_REGISTRY_TYPE must be harbor or runfield"
+            )
         self._artifacts: list[dict[str, object]] | None = None
+
+    def _catalog_request(self, url: str) -> str | Request:
+        if not self.publisher.username or not self.publisher.password:
+            return url
+        request = Request(url)
+        token = base64.b64encode(
+            f"{self.publisher.username}:{self.publisher.password}".encode()
+        ).decode("ascii")
+        request.add_unredirected_header("Authorization", f"Basic {token}")
+        return request
 
     def list_artifacts(self) -> list[dict[str, object]]:
         """List task artifacts using available credentials; only a missing repo is a miss."""
@@ -353,6 +376,8 @@ class RegistryClient:
             context.check_hostname = False
             context.verify_mode = ssl.CERT_NONE
         opener = build_opener(ProxyHandler({}), HTTPSHandler(context=context))
+        if self.registry_type == "runfield":
+            return self._list_runfield_artifacts(opener)
         url = (
             f"https://{self.target.registry}/api/v2.0/projects/"
             f"{quote(self.target.project, safe='')}/repositories/"
@@ -361,14 +386,7 @@ class RegistryClient:
         artifacts: list[dict[str, object]] = []
         page = 1
         while True:
-            request = f"{url}?page_size=100&with_tag=true&page={page}"
-            if self.publisher.username and self.publisher.password:
-                request = Request(request)
-                token = base64.b64encode(
-                    f"{self.publisher.username}:{self.publisher.password}".encode()
-                ).decode("ascii")
-                # Do not forward registry credentials on HTTP redirects.
-                request.add_unredirected_header("Authorization", f"Basic {token}")
+            request = self._catalog_request(f"{url}?page_size=100&with_tag=true&page={page}")
             try:
                 with opener.open(request, timeout=30) as response:
                     batch = json.load(response)
@@ -387,8 +405,47 @@ class RegistryClient:
                 return artifacts
             page += 1
 
+    def _list_runfield_artifacts(self, opener) -> list[dict[str, object]]:
+        """Translate Runfield's project catalog into the existing artifact shape."""
+        scheme = "https" if self.publisher.tls_verify else "http"
+        url = f"{scheme}://{self.target.registry}/api/artifacts"
+        artifacts: list[dict[str, object]] = []
+        offset = 0
+        while True:
+            query = urlencode({
+                "project": self.target.project,
+                "q": self.target.task_repository,
+                "state": "ready",
+                "kind": "image",
+                "offset": offset,
+            })
+            with opener.open(self._catalog_request(f"{url}?{query}"), timeout=30) as response:
+                payload = json.load(response)
+            for item in payload["items"]:
+                if item.get("repository") != self.target.repository or item.get("state") != "ready":
+                    continue
+                pushed = datetime.fromtimestamp(item["updated"], tz=timezone.utc).isoformat()
+                artifacts.append(
+                    {
+                        "digest": item["digest"],
+                        "manifest_media_type": DOCKER_MANIFEST,
+                        "push_time": pushed,
+                        "tags": [{"name": tag, "push_time": pushed} for tag in item.get("tags") or []],
+                    }
+                )
+            next_offset = payload.get("next_offset") or 0
+            if not next_offset:
+                return artifacts
+            if next_offset <= offset:
+                raise ValueError(f"Runfield artifact listing did not advance next_offset: {next_offset}")
+            offset = next_offset
+
     def latest_image(
-        self, service: str, *, single_service: bool
+        self,
+        service: str,
+        *,
+        single_service: bool,
+        preferred_tag: str | None = None,
     ) -> dict[str, str] | None:
         candidates = []
         # Resolve all services against the same initial repository listing.
@@ -420,7 +477,7 @@ class RegistryClient:
                 timestamp = datetime.fromisoformat(pushed.replace("Z", "+00:00"))
                 if timestamp.tzinfo is None:
                     timestamp = timestamp.replace(tzinfo=timezone.utc)
-                return timestamp, name, artifact["digest"]
+                return timestamp, name == preferred_tag, name, artifact["digest"]
 
             selected = max(candidates, key=order)
         else:
