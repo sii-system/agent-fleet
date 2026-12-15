@@ -127,6 +127,44 @@ class ClaudeCommandPatchTest(unittest.TestCase):
             [{"HARBOR_TRIAL_ID": "hello_sandbox__AbCdEfG"}],
         )
 
+    def test_runfield_hook_uses_isolated_python_when_pip_is_missing(self):
+        module = load_module()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            python = root / "python3.12"
+            python.write_text(
+                "#!/usr/bin/env bash\nset -euo pipefail\n"
+                '[[ "$1" == -c ]] || exit 1\n'
+                'echo "$0"\n'
+            )
+            python.chmod(0o755)
+            uv = root / "uv"
+            uv.write_text(
+                "#!/usr/bin/env bash\nset -euo pipefail\n"
+                'if [[ "$1" == venv ]]; then [[ "$5" == "$HOME/python3.12" ]]; mkdir -p "${!#}/bin"; exit 0; fi\n'
+                '[[ "$1" == pip && "$2" == install && "$3" == --python ]]\n'
+                'printf "#!/usr/bin/env bash\\nset -euo pipefail\\n" > "$4"\n'
+                """echo 'if [[ "$1" == -c || "$1" == - ]]; then exit 0; fi' >> "$4"\n"""
+                """echo 'echo "isolated hook $2"' >> "$4"\n"""
+                'chmod +x "$4"\n'
+            )
+            uv.chmod(0o755)
+            with mock.patch.dict(os.environ, {
+                "HOME": tmp, "HARBOR_BACKEND_PREINSTALLED_AGENTS": "1",
+                "PATH": tmp + os.pathsep + os.environ["PATH"],
+                "HARBOR_VERIFIER_UV_BIN_DIR_MOUNT_PATH": tmp,
+            }):
+                subprocess.run(
+                    ["bash", "-c", "set -euo pipefail; py_bin=python3.12; "
+                     + module._runfield_hook_bootstrap() + "exit 1"],
+                    check=True,
+                )
+                settings = json.loads(module._build_hook_settings_json("/hook.py"))
+                command = settings["hooks"]["Stop"][0]["hooks"][0]["command"]
+                result = subprocess.run(["sh", "-c", command], capture_output=True,
+                                        text=True, check=True)
+                self.assertEqual(result.stdout.strip(), "isolated hook Stop")
+
     def test_opik_hooks_do_not_use_login_shells(self) -> None:
         module = load_module()
         settings = json.loads(
