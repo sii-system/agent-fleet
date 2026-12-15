@@ -185,6 +185,42 @@ async def serve(template: TrialConfig, root: Path, trials: Path, limit: int) -> 
             await asyncio.gather(*tasks)
 
 
+def _configure_opensandbox(
+    environ: Mapping[str, str], agent_env: dict[str, str], verifier_env: dict[str, str],
+) -> list[dict[str, object]]:
+    """Bind host-prepared files and pass their guest paths to the right process."""
+    mounts = []
+    for prefix in ("HARBOR_CC_CLAUDE_TGZ", "HARBOR_CC_PY_WHEEL_DIR"):
+        source = environ.get(f"{prefix}_SOURCE")
+        target = environ.get(f"{prefix}_MOUNT_PATH")
+        if source and target:
+            mounts.append((Path(source), target, "exists"))
+    if node_url := environ.get("HARBOR_CC_NODE_DIST_URL"):
+        agent_env["CC_NODE_DIST_URL"] = node_url
+
+    def required_file(prefix: str) -> str:
+        source = Path(environ.get(f"{prefix}_SOURCE", ""))
+        if not source.is_file():
+            raise ValueError(f"{prefix}_SOURCE must point to a prepared file")
+        target = environ[f"{prefix}_MOUNT_PATH"]
+        mounts.append((source, target, "always"))
+        return target
+
+    if environ.get("HARBOR_CC_WEB_MCP_ENABLED") == "1":
+        agent_env["CC_WEB_MCP_PATH"] = required_file("HARBOR_CC_WEB_MCP")
+        agent_env["EXA_API_KEY"] = environ["EXA_API_KEY"]
+    bundle = environ.get("VERIFIER_RUNTIME_BUNDLE_ID", "none")
+    if bundle != "none":
+        root = environ["VERIFIER_RUNTIME_BUNDLE_ROOT"]
+        verifier_env.update(
+            HARBOR_VERIFIER_RUNTIME_BUNDLE_ID=bundle,
+            HARBOR_VERIFIER_RUNTIME_BUNDLE_ARCHIVE=required_file("VERIFIER_RUNTIME_BUNDLE_ARCHIVE"),
+            HARBOR_VERIFIER_RUNTIME_BUNDLE_ROOT=root,
+            HARBOR_VERIFIER_PYTHON=f"{root}/bin/python",
+        )
+    return readonly_mounts(mounts)
+
+
 def build_default_trial_config(environ: Mapping[str, str]) -> TrialConfig:
     """Synthesize a default native TrialConfig from host rollout env vars."""
     backend = environ.get("RL_ENVIRONMENT_TYPE") or environ.get("HARBOR_ENVIRONMENT_TYPE")
@@ -216,18 +252,10 @@ def build_default_trial_config(environ: Mapping[str, str]) -> TrialConfig:
         value = environ.get("RL_" + name.upper())
         if value:
             kwargs[name] = json.loads(value)
+    verifier_env = mirrors | verifier_environment(environ)
     environment: dict[str, object] = {"import_path": NATIVE_BACKEND_IMPORTS[backend]}
     if backend == "opensandbox":
-        # YiCloud uploads declared read-only mounts before Claude Code starts.
-        mounts = []
-        for prefix in ("HARBOR_CC_CLAUDE_TGZ", "HARBOR_CC_PY_WHEEL_DIR"):
-            source = environ.get(f"{prefix}_SOURCE")
-            target = environ.get(f"{prefix}_MOUNT_PATH")
-            if source and target:
-                mounts.append((Path(source), target, "exists"))
-        environment["mounts"] = readonly_mounts(mounts)
-        if node_url := environ.get("HARBOR_CC_NODE_DIST_URL"):
-            agent_env["CC_NODE_DIST_URL"] = node_url
+        environment["mounts"] = _configure_opensandbox(environ, agent_env, verifier_env)
     return TrialConfig.model_validate({
         "task": {"path": environ.get("RL_DATASET_ROOT", ".")},
         "timeout_multiplier": float(environ.get("HARBOR_TIMEOUT_MULTIPLIER", "3")),
@@ -235,7 +263,7 @@ def build_default_trial_config(environ: Mapping[str, str]) -> TrialConfig:
         "agent": {"name": "claude-code", "model_name": environ.get("RL_MODEL_NAME", "policy"),
                   "kwargs": kwargs, "env": agent_env},
         "environment": environment,
-        "verifier": {"env": mirrors | verifier_environment(environ)},
+        "verifier": {"env": verifier_env},
     })
 
 

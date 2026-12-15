@@ -365,6 +365,53 @@ class NativeRolloutTest(unittest.TestCase):
             self.assertFalse(runfield.environment.mounts)
             self.assertNotIn("CC_NODE_DIST_URL", runfield.agent.env)
 
+    def test_automatic_opensandbox_activates_selected_verifier_bundle(self):
+        with tempfile.TemporaryDirectory() as directory:
+            archive = Path(directory) / "bundle.tar.gz"
+            archive.touch()
+            host = {
+                "RL_ENVIRONMENT_TYPE": "opensandbox", "AGENT_FLEET_PROXY_AUTH_SECRET": "unit-test-only",
+                "VERIFIER_RUNTIME_BUNDLE_ID": "bundle", "VERIFIER_RUNTIME_BUNDLE_ROOT": "/runtime/bundle",
+                "VERIFIER_RUNTIME_BUNDLE_ARCHIVE_SOURCE": str(archive),
+                "VERIFIER_RUNTIME_BUNDLE_ARCHIVE_MOUNT_PATH": "/cache/bundle.tar.gz",
+                "HARBOR_VERIFIER_XDIST_WORKERS": "2",
+            }
+            trial = configure_trial(load_trial_template(host), self.request(), Path("/trials"))
+            self.assertEqual(trial.environment.mounts, [
+                {"type": "bind", "source": str(archive), "target": "/cache/bundle.tar.gz", "read_only": True},
+            ])
+            self.assertEqual(trial.verifier.env, {
+                "HARBOR_VERIFIER_RUNTIME_BUNDLE_ID": "bundle",
+                "HARBOR_VERIFIER_RUNTIME_BUNDLE_ROOT": "/runtime/bundle",
+                "HARBOR_VERIFIER_RUNTIME_BUNDLE_ARCHIVE": "/cache/bundle.tar.gz",
+                "HARBOR_VERIFIER_PYTHON": "/runtime/bundle/bin/python",
+                "PYTEST_XDIST_AUTO_NUM_WORKERS": "2",
+            })
+            self.assertNotIn("HARBOR_VERIFIER_PYTHON", trial.agent.env)
+
+    def test_automatic_opensandbox_delivers_web_mcp_only_when_enabled(self):
+        with tempfile.TemporaryDirectory() as directory:
+            artifact = Path(directory) / "web.pyz"
+            host = {
+                "RL_ENVIRONMENT_TYPE": "opensandbox", "AGENT_FLEET_PROXY_AUTH_SECRET": "unit-test-only",
+                "HARBOR_CC_WEB_MCP_SOURCE": str(artifact), "HARBOR_CC_WEB_MCP_MOUNT_PATH": "/cache/web.pyz",
+                "EXA_API_KEY": "test-search-key",
+            }
+            disabled = load_trial_template(host)
+            self.assertFalse(disabled.environment.mounts)
+            self.assertNotIn("EXA_API_KEY", disabled.agent.env)
+            host["HARBOR_CC_WEB_MCP_ENABLED"] = "1"
+            with self.assertRaisesRegex(ValueError, "HARBOR_CC_WEB_MCP"):
+                load_trial_template(host)
+            artifact.touch()
+            trial = configure_trial(load_trial_template(host), self.request(), Path("/trials"))
+            self.assertEqual(trial.environment.mounts, [
+                {"type": "bind", "source": str(artifact), "target": "/cache/web.pyz", "read_only": True},
+            ])
+            self.assertEqual(trial.agent.env["CC_WEB_MCP_PATH"], "/cache/web.pyz")
+            self.assertEqual(trial.agent.env["EXA_API_KEY"], "test-search-key")
+            self.assertNotIn("EXA_API_KEY", trial.verifier.env)
+
     def test_build_default_trial_config_supports_runfield(self):
         template = build_default_trial_config({
             "RL_AGENT": "claude-code",
