@@ -315,9 +315,12 @@ class NativeRolloutTest(unittest.TestCase):
             "HARBOR_DISALLOWED_TOOLS": "WebSearch",
             "CLAUDE_CODE_VERSION": "2.1.90",
             "PIP_INDEX_URL": "https://pypi.org/simple/",
+            "HARBOR_CC_NODE_DIST_URL": "https://mirror.example/node.tar.gz",
         })
         self.assertEqual(template.agent.name, "claude-code")
         self.assertEqual(template.environment.import_path, "yicloud_opensandbox:YiCloudOpenSandboxEnvironment")
+        self.assertFalse(template.environment.mounts)
+        self.assertEqual(template.agent.env["CC_NODE_DIST_URL"], "https://mirror.example/node.tar.gz")
         self.assertEqual(template.timeout_multiplier, 3.0)
         self.assertEqual(template.agent_setup_timeout_multiplier, 20.0)
         self.assertEqual(template.agent.env["ANTHROPIC_AUTH_TOKEN"], "proxy-secret-123")
@@ -332,6 +335,35 @@ class NativeRolloutTest(unittest.TestCase):
         configured = configure_trial(template, self.request(), Path("/trials"))
         self.assertEqual(configured.agent.env["ANTHROPIC_AUTH_TOKEN"], "proxy-secret-123")
         self.assertEqual(configured.agent.env["ANTHROPIC_BASE_URL"], "http://model-one")
+
+    def test_automatic_opensandbox_delivers_cached_claude_and_node(self):
+        with tempfile.TemporaryDirectory() as directory:
+            wheels = Path(directory) / "wheels"
+            wheels.mkdir()
+            (wheels / "node-runtime.tar.gz").touch()
+            claude = Path(directory) / "claude.tgz"
+            claude.touch()
+            host = {
+                "RL_ENVIRONMENT_TYPE": "opensandbox",
+                "AGENT_FLEET_PROXY_AUTH_SECRET": "unit-test-only",
+                "HARBOR_CC_CLAUDE_TGZ_SOURCE": str(claude),
+                "HARBOR_CC_CLAUDE_TGZ_MOUNT_PATH": "/cache/claude.tgz",
+                "HARBOR_CC_PY_WHEEL_DIR_SOURCE": str(wheels),
+                "HARBOR_CC_PY_WHEEL_DIR_MOUNT_PATH": "/cache/wheels",
+                "HARBOR_CC_NODE_DIST_URL": "https://mirror.example/node.tar.gz",
+            }
+            trial = configure_trial(load_trial_template(host), self.request(), Path("/trials"))
+            self.assertEqual(trial.environment.mounts, [
+                {"type": "bind", "source": str(claude), "target": trial.agent.env["CC_OPIK_CLAUDE_TGZ_PATH"],
+                 "read_only": True},
+                {"type": "bind", "source": str(wheels), "target": trial.agent.env["CC_OPIK_PY_WHEEL_DIR"],
+                 "read_only": True},
+            ])
+            self.assertEqual(trial.agent.env["CC_NODE_DIST_URL"], host["HARBOR_CC_NODE_DIST_URL"])
+
+            runfield = load_trial_template(host | {"RL_ENVIRONMENT_TYPE": "runfield"})
+            self.assertFalse(runfield.environment.mounts)
+            self.assertNotIn("CC_NODE_DIST_URL", runfield.agent.env)
 
     def test_build_default_trial_config_supports_runfield(self):
         template = build_default_trial_config({

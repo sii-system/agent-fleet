@@ -20,6 +20,7 @@ from harbor.models.trial.config import TrialConfig
 from harbor.trial.queue import TrialQueue
 from harbor_environment_adapters.core.config import resolve_backend_plan
 from harbor_environment_adapters.core.launch import verifier_environment
+from harbor_shell_utils import readonly_mounts
 from rollout_worker_utils import (
     build_llm_kwargs,
     build_request_headers,
@@ -215,13 +216,25 @@ def build_default_trial_config(environ: Mapping[str, str]) -> TrialConfig:
         value = environ.get("RL_" + name.upper())
         if value:
             kwargs[name] = json.loads(value)
+    environment: dict[str, object] = {"import_path": NATIVE_BACKEND_IMPORTS[backend]}
+    if backend == "opensandbox":
+        # YiCloud uploads declared read-only mounts before Claude Code starts.
+        mounts = []
+        for prefix in ("HARBOR_CC_CLAUDE_TGZ", "HARBOR_CC_PY_WHEEL_DIR"):
+            source = environ.get(f"{prefix}_SOURCE")
+            target = environ.get(f"{prefix}_MOUNT_PATH")
+            if source and target:
+                mounts.append((Path(source), target, "exists"))
+        environment["mounts"] = readonly_mounts(mounts)
+        if node_url := environ.get("HARBOR_CC_NODE_DIST_URL"):
+            agent_env["CC_NODE_DIST_URL"] = node_url
     return TrialConfig.model_validate({
         "task": {"path": environ.get("RL_DATASET_ROOT", ".")},
         "timeout_multiplier": float(environ.get("HARBOR_TIMEOUT_MULTIPLIER", "3")),
         "agent_setup_timeout_multiplier": float(environ.get("HARBOR_AGENT_SETUP_TIMEOUT_MULTIPLIER", "20")),
         "agent": {"name": "claude-code", "model_name": environ.get("RL_MODEL_NAME", "policy"),
                   "kwargs": kwargs, "env": agent_env},
-        "environment": {"import_path": NATIVE_BACKEND_IMPORTS[backend]},
+        "environment": environment,
         "verifier": {"env": mirrors | verifier_environment(environ)},
     })
 
