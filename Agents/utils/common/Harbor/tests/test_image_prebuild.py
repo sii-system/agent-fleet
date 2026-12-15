@@ -10,7 +10,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 HARBOR = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(HARBOR))
@@ -258,3 +258,20 @@ class DatasetPrebuildTest(unittest.TestCase):
         for summary in (self.root / "runs").glob("*/summary.json"):
             self.assertEqual(json.loads(summary.read_text())["ready"], 3)
             self.assertEqual(len(list((summary.parent / "bundles").glob("*.json"))), 3)
+
+    def test_require_prebuilt_skips_docker_preflight_and_gc(self):
+        args = batch.parse_args([
+            str(self.dataset), "test", "--registry", "registry.example", "--project", "test",
+            "--docker-config", str(self.root / "missing-docker-config.json"),
+            "--prebuild-root", str(self.root / "runs"), "--cache-root", str(self.root / "cache"),
+            "--require-prebuilt", "--no-reuse-local-upload-cache",
+        ])
+        fake_bundle = Mock(
+            main_image_ref="registry.example/test/task@sha256:" + "a" * 64,
+            manifest_path=self.root / "bundle.json",
+        )
+        with (
+            patch.object(batch, "prepare_task_images", return_value=fake_bundle),
+            patch.object(batch.subprocess, "run", side_effect=AssertionError("docker should not run")),
+        ):
+            self.assertEqual(batch.run(args), 0)
