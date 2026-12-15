@@ -74,15 +74,15 @@ SIMILARITY_FILLER_TOKENS = {
 LENS_INSTRUCTIONS = {
     "correctness": (
         "Focus on runtime correctness, state transitions, error handling, and "
-        "cross-file behavior. Use at most 16 tool calls."
+        "cross-file behavior."
     ),
     "security": (
         "Focus on trust boundaries, injection, credential exposure, permissions, "
-        "and unsafe data flow. Use at most 16 tool calls."
+        "and unsafe data flow."
     ),
     "tests/regression": (
         "Focus on concrete behavioral regressions across callers, configuration, "
-        "and tests. Missing coverage alone is not a defect. Use at most 16 tool calls."
+        "and tests. Missing coverage alone is not a defect."
     ),
 }
 INLINE_ROUTING_INSTRUCTION = (
@@ -532,12 +532,13 @@ class PiClient:
                 "--provider", self.provider,
                 "--model", self.model,
                 "--no-session",
-                "--approve",
             ]
             if no_tools:
                 command_prefix += [
-                    "--no-tools", "--no-extensions", "--no-skills", "--no-context-files",
+                    "--no-approve", "--no-tools", "--no-extensions", "--no-skills", "--no-context-files",
                 ]
+            else:
+                command_prefix.append("--approve")
             command = command_prefix + ["--system-prompt", system_prompt]
             current_input = model_input
 
@@ -579,6 +580,8 @@ class PiClient:
 
                 try:
                     payload = _validate_pi_stream(completed.stdout or "")
+                    if no_tools and payload["_pi_tool_calls"]:
+                        raise PiReviewError("tool-free Pi unexpectedly executed tools")
                     if response_validator is not None:
                         try:
                             response_validator(payload)
@@ -600,8 +603,7 @@ class PiClient:
                     format_error = exc
                     prior_tool_calls += exc.tool_calls
                     if exc.response_text is not None:
-                        command = command_prefix + [
-                            "--no-tools",
+                        command = command_prefix + ([] if no_tools else ["--no-tools"]) + [
                             "--system-prompt",
                             f"{system_prompt.rstrip()}\n\n{FORMAT_REPAIR_INSTRUCTION}",
                         ]
@@ -623,6 +625,7 @@ def run_review(
     expected_head_sha: str | None = None,
     expected_base_sha: str | None = None,
     verification_mode: str = "off",
+    no_tools: bool = False,
     publish: bool = True,
     report: dict | None = None,
 ) -> str:
@@ -634,6 +637,8 @@ def run_review(
         pull = github.get_pull(pull_number)
         head_sha = pull["head"]["sha"]
         base_sha = pull["base"]["sha"]
+        if pull.get("state", "open") != "open":
+            return "stale"
         if expected_head_sha is not None and head_sha != expected_head_sha:
             return "stale"
         if (
@@ -675,9 +680,17 @@ def run_review(
         def review_lens(lens: str, instruction: str, model_input: str) -> dict:
             started = time.monotonic()
             try:
+                if no_tools:
+                    instruction += (
+                        " Tools are disabled. Review only the supplied diff. "
+                        "Omit findings requiring unseen code."
+                    )
+                else:
+                    instruction += " Use at most 16 tool calls."
                 return pi_client.review(
                     f"{prompt.rstrip()}\n\n{routing_instruction}\n\n{instruction}",
                     model_input,
+                    no_tools=no_tools,
                     retry_malformed=True,
                     response_validator=validate_lens_response,
                 )
@@ -690,16 +703,20 @@ def run_review(
             ) as input_directory,
             ThreadPoolExecutor(max_workers=len(LENS_INSTRUCTIONS)) as executor,
         ):
-            source_directory = Path(input_directory) / "source.git"
-            pi_client.prepare_source(github, head_sha, source_directory)
-            model_input, truncated = _prepare_model_input(
-                pull,
-                whole_diff,
-                Path(input_directory),
-                _source_context(
-                    pull, raw_files, skipped, Path(input_directory), source_directory
-                ),
-            )
+            if no_tools:
+                # A tool-free model cannot open a manifest or an attached diff.
+                model_input, truncated = _limit_model_input(_review.build_model_input(pull, whole_diff))
+            else:
+                source_directory = Path(input_directory) / "source.git"
+                pi_client.prepare_source(github, head_sha, source_directory)
+                model_input, truncated = _prepare_model_input(
+                    pull,
+                    whole_diff,
+                    Path(input_directory),
+                    _source_context(
+                        pull, raw_files, skipped, Path(input_directory), source_directory
+                    ),
+                )
             futures = {}
             for lens, instruction in LENS_INSTRUCTIONS.items():
                 futures[lens] = executor.submit(
@@ -799,7 +816,11 @@ def run_review(
             inline_findings = findings[: _review.MAX_COMMENTS]
             reported_findings = inline_findings
         current = github.get_pull(pull_number)
-        if current["head"]["sha"] != head_sha or current["base"]["sha"] != base_sha:
+        if (
+            current.get("state", "open") != "open"
+            or current["head"]["sha"] != head_sha
+            or current["base"]["sha"] != base_sha
+        ):
             return "stale"
 
         summary_options: dict[str, Any] = {
@@ -837,7 +858,10 @@ def run_review(
             f"{lens}={tool_calls_by_lens.get(lens, 'unavailable')}"
             for lens in LENS_INSTRUCTIONS
         )
-        summary += f"\n\nTool calls by lens: {tool_call_counts}"
+        if no_tools:
+            summary += "\n\nDiscovery was limited to the supplied diff with tools disabled."
+        else:
+            summary += f"\n\nTool calls by lens: {tool_call_counts}"
         if partial:
             summary = summary.replace(
                 "Coverage: Complete",
@@ -870,6 +894,7 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--verification-mode", choices=("off", "shadow", "enforce"), default="off")
     parser.add_argument("--no-publish", action="store_true", help="evaluate without writing GitHub reviews")
+    parser.add_argument("--no-tools", action="store_true", help="limit discovery to the inline diff")
     parser.add_argument("--output", type=Path, help="private JSON report; must not already exist")
     args = parser.parse_args()
     if args.no_publish and args.output is None:
@@ -917,7 +942,8 @@ def main() -> int:
                     github, pi_client, pull_number, prompt, review_id=review_id,
                     expected_head_sha=event_pull["head"]["sha"],
                     expected_base_sha=event_pull["base"]["sha"],
-                    verification_mode=args.verification_mode, publish=not args.no_publish, report=report,
+                    verification_mode=args.verification_mode, no_tools=args.no_tools,
+                    publish=not args.no_publish, report=report,
                 )
                 report["result"] = result
             except (PiReviewError, OSError) as exc:

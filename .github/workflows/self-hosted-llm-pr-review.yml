@@ -1,8 +1,9 @@
 name: Self-Hosted LLM PR Review
 
 "on":
-  pull_request_target:
-    types: [opened, reopened, synchronize, ready_for_review]
+  workflow_run:
+    workflows: [Pi PR request]
+    types: [completed]
   workflow_dispatch:
     inputs:
       pr_number:
@@ -23,85 +24,36 @@ permissions:
   contents: read
   pull-requests: write
 
-concurrency:
-  group: self-hosted-llm-pr-review-${{ github.event.pull_request.number }}-${{ github.event_name }}-${{ inputs.pr_number }}
-  cancel-in-progress: true
-
 jobs:
   review:
     name: Self-hosted review
+    if: >-
+      (github.event_name == 'workflow_dispatch' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)) ||
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.path == '.github/workflows/pi-pr-request.yml' &&
+      github.event.workflow_run.conclusion == 'success'
+    concurrency:
+      group: self-hosted-llm-pr-review-${{ github.event.workflow_run.head_repository.id }}-${{ github.event.workflow_run.head_branch }}-${{ inputs.pr_number }}
+      cancel-in-progress: true
     runs-on: [self-hosted, Linux, X64, container, code-review]
     environment: self-hosted-env
     timeout-minutes: 30
     steps:
+      - name: Check out trusted default branch revision
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
       - name: Resolve review target
         id: target
         env:
-          EVENT_NAME: ${{ github.event_name }}
+          GITHUB_TOKEN: ${{ github.token }}
           INPUT_PR_NUMBER: ${{ inputs.pr_number }}
-          REPOSITORY: ${{ github.repository }}
-          GH_TOKEN: ${{ github.token }}
-          TEMPORARY_DIRECTORY: ${{ runner.temp }}
-        run: |
-          set -euo pipefail
-          python3 -I - <<'PY'
-          import json
-          import os
-          import re
-          from pathlib import Path
-          from urllib.request import Request, urlopen
-
-          if os.environ["EVENT_NAME"] == "pull_request_target":
-              event_path = Path(os.environ["GITHUB_EVENT_PATH"])
-              event = json.loads(event_path.read_text(encoding="utf-8"))
-          else:
-              number = int(os.environ["INPUT_PR_NUMBER"])
-              if number < 1:
-                  raise ValueError("pr_number must be positive")
-              request = Request(
-                  (
-                      "https://api.github.com/repos/"
-                      f"{os.environ['REPOSITORY']}/pulls/{number}"
-                  ),
-                  headers={
-                      "Accept": "application/vnd.github+json",
-                      "Authorization": f"Bearer {os.environ['GH_TOKEN']}",
-                      "X-GitHub-Api-Version": "2022-11-28",
-                  },
-              )
-              with urlopen(request, timeout=30) as response:
-                  pull = json.loads(response.read())
-              if pull.get("state") != "open":
-                  raise ValueError("pr_number must identify an open pull request")
-              if pull["base"]["repo"]["full_name"] != os.environ["REPOSITORY"]:
-                  raise ValueError("pull request base repository does not match")
-              event = {"pull_request": pull}
-              event_path = (
-                  Path(os.environ["TEMPORARY_DIRECTORY"])
-                  / "pr-review-event.json"
-              )
-              event_path.write_text(json.dumps(event), encoding="utf-8")
-
-          pull = event["pull_request"]
-          base_sha = pull["base"]["sha"]
-          head_sha = pull["head"]["sha"]
-          if not all(
-              re.fullmatch(r"[0-9a-f]{40}", value)
-              for value in (base_sha, head_sha)
-          ):
-              raise ValueError("pull request revisions must be full SHAs")
-          with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as output:
-              output.write(f"base_sha={base_sha}\n")
-              output.write(f"event_path={event_path}\n")
-          PY
-
-      - name: Check out trusted base revision
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ steps.target.outputs.base_sha || github.event.pull_request.base.sha }}
-          persist-credentials: false
+        run: python3 -I .github/scripts/pi_pr_target.py review
 
       - name: Verify pi is available
+        if: steps.target.outputs.event_path != ''
         env:
           PI_VERSION: "0.81.1"
         run: |
@@ -113,6 +65,7 @@ jobs:
           fi
 
       - name: Review pull request with pi agent
+        if: steps.target.outputs.event_path != ''
         env:
           GITHUB_TOKEN: ${{ github.token }}
           LLM_REVIEW_API_KEY: ${{ secrets.LLM_REVIEW_API_KEY }}
@@ -124,6 +77,7 @@ jobs:
           python3 .github/scripts/pi_pr_review.py
           --event-path "${{ steps.target.outputs.event_path }}"
           --prompt-path .github/scripts/pi_review_prompt.md
+          --no-tools
           --verification-mode "$VERIFICATION_MODE"
           --output "${{ runner.temp }}/pi-review-${{ github.run_id }}-${{ github.run_attempt }}.json"
           ${{ github.event_name == 'workflow_dispatch' && !inputs.publish_review && '--no-publish' || '' }}

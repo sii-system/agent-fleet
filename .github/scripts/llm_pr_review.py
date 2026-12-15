@@ -337,6 +337,9 @@ class GitHubClient:
     def list_reviews(self, number: int) -> list[dict[str, Any]]:
         return self._list_pages(f"/pulls/{number}/reviews")
 
+    def list_issue_comments(self, number: int) -> list[dict[str, Any]]:
+        return self._list_pages(f"/issues/{number}/comments")
+
     def create_issue_comment(self, number: int, body: str) -> dict[str, Any]:
         return self._request(
             "POST",

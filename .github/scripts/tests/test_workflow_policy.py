@@ -35,29 +35,37 @@ class WorkflowPolicyTest(unittest.TestCase):
                     self.assertTrue(job["runs-on"].startswith("ubuntu-"))
                     self.assertNotIn("permissions", job)
 
-    def test_pr_automation_checks_out_the_trusted_base(self):
-        for name, trusted_ref in (
-            ("self-hosted-llm-pr-review.yml", "${{ steps.target.outputs.base_sha || github.event.pull_request.base.sha }}"),
-            ("pi-pr-summary.yml", "${{ github.event.pull_request.base.sha }}"),
-        ):
+    def test_pi_request_is_unprivileged_and_consumers_use_default_branch_code(self):
+        request = yaml.safe_load((WORKFLOWS / "pi-pr-request.yml").read_text())
+        self.assertEqual(set(request["on"]), {"pull_request"})
+        self.assertEqual(request["permissions"], {})
+        for job in request["jobs"].values():
+            self.assertTrue(job["runs-on"].startswith("ubuntu-"))
+            self.assertNotIn("permissions", job)
+            self.assertNotIn("environment", job)
+
+        for name in ("self-hosted-llm-pr-review.yml", "pi-pr-summary.yml"):
             with self.subTest(workflow=name):
                 workflow = yaml.safe_load((WORKFLOWS / name).read_text())
+                self.assertLessEqual(set(workflow["on"]), {"workflow_run", "workflow_dispatch"})
+                self.assertEqual(workflow["on"]["workflow_run"]["workflows"], [request["name"]])
                 self.assertEqual(
                     workflow["permissions"], {"contents": "read", "pull-requests": "write"}
                 )
                 for job in workflow["jobs"].values():
                     self.assertNotIn("permissions", job)
-                    if name == "self-hosted-llm-pr-review.yml":
-                        self.assertTrue({"self-hosted", "container", "code-review"}.issubset(job["runs-on"]))
+                    self.assertTrue({"self-hosted", "container", "code-review"}.issubset(job["runs-on"]))
                     checkouts = [
                         step for step in job["steps"]
                         if step.get("uses", "").startswith("actions/checkout@")
                     ]
                     self.assertEqual(len(checkouts), 1)
-                    self.assertEqual(
-                        re.sub(r"\s+", "", checkouts[0]["with"]["ref"]),
-                        re.sub(r"\s+", "", trusted_ref),
-                    )
+                    self.assertEqual(checkouts[0]["with"]["ref"], "${{ github.sha }}")
+                    for step in job["steps"]:
+                        if "LLM_REVIEW_API_KEY" in step.get("env", {}):
+                            self.assertIn("steps.target.outputs.event_path", step["if"])
+                            if name == "self-hosted-llm-pr-review.yml":
+                                self.assertIn("--no-tools", step["run"])
 
     def test_benchmarks_preserve_shared_hosts_and_redact_before_upload(self):
         for name in ("harbor-e2e-validation.yml", "harbor-self-hosted-nightly.yml"):

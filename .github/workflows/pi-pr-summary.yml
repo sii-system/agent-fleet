@@ -1,32 +1,43 @@
 name: Pi PR Summary
 
 "on":
-  pull_request_target:
-    types: [opened]
-    branches: [main]
+  workflow_run:
+    workflows: [Pi PR request]
+    types: [completed]
 
 permissions:
   contents: read
   pull-requests: write
 
-concurrency:
-  group: pi-pr-summary-${{ github.event.pull_request.number }}
-  cancel-in-progress: true
-
 jobs:
   summary:
     name: Self-hosted summary
-    runs-on: [self-hosted, Linux, X64]
+    if: >-
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.path == '.github/workflows/pi-pr-request.yml' &&
+      github.event.workflow_run.conclusion == 'success' &&
+      startsWith(github.event.workflow_run.display_title, 'Pi opened #')
+    concurrency:
+      group: pi-pr-summary-${{ github.event.workflow_run.head_repository.id }}-${{ github.event.workflow_run.head_branch }}
+      cancel-in-progress: false
+    runs-on: [self-hosted, Linux, X64, container, code-review]
     environment: self-hosted-env
     timeout-minutes: 20
     steps:
-      - name: Check out trusted base revision
+      - name: Check out trusted default branch revision
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event.pull_request.base.sha }}
+          ref: ${{ github.sha }}
           persist-credentials: false
 
+      - name: Resolve review target
+        id: target
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 -I .github/scripts/pi_pr_target.py summary
+
       - name: Verify pi is available
+        if: steps.target.outputs.event_path != ''
         env:
           PI_VERSION: "0.81.1"
         run: |
@@ -38,6 +49,7 @@ jobs:
           fi
 
       - name: Summarize pull request with pi agent
+        if: steps.target.outputs.event_path != ''
         env:
           GITHUB_TOKEN: ${{ github.token }}
           LLM_REVIEW_API_KEY: ${{ secrets.LLM_REVIEW_API_KEY }}
@@ -45,5 +57,5 @@ jobs:
           LLM_REVIEW_MODEL: ${{ vars.LLM_REVIEW_MODEL }}
         run: >-
           python3 .github/scripts/pi_pr_summary.py
-          --event-path "$GITHUB_EVENT_PATH"
+          --event-path "${{ steps.target.outputs.event_path }}"
           --prompt-path .github/scripts/pi_summary_prompt.md
