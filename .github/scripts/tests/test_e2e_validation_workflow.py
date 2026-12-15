@@ -1,16 +1,144 @@
+import asyncio
 import os
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
 
-from workflow_helpers import step_script
+from workflow_helpers import step_script, workflow_step
 
 ROOT = Path(__file__).resolve().parents[3]
 WORKFLOW = ROOT / ".github" / "workflows" / "harbor-e2e-validation.yml"
 
 
 class E2eValidationWorkflowTest(unittest.TestCase):
+    def test_download_retry_discards_partial_extraction(self):
+        with patch.object(sys, "path", [str(ROOT / ".github/scripts"), *sys.path]):
+            import runfield_download as download
+
+        task = SimpleNamespace(name="fix-git", get_name=lambda: "terminal-bench/fix-git")
+        registry = SimpleNamespace(download_dataset_files=AsyncMock())
+        attempts = []
+
+        async def fetch(*, task_ids, output_dir, export):
+            partial = output_dir / "fix-git"
+            partial.mkdir()
+            attempts.append(partial)
+            if len(attempts) == 1:
+                (partial / "partial").touch()
+                raise ConnectionError("stream closed")
+            (partial / "task.toml").touch()
+
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch("harbor.tasks.client.TaskClient.download_tasks", side_effect=fetch),
+            patch("harbor.auth.client.reset_client"),
+            patch("asyncio.sleep"),
+        ):
+            dest = Path(tmp)
+            asyncio.run(download.export_tasks(registry, SimpleNamespace(files=[]), [task], dest))
+            self.assertEqual(list(dest.rglob("task.toml")), [dest / "fix-git/task.toml"])
+            self.assertFalse(any(dest.rglob("partial")))
+
+    def test_host_capacity_selects_runfield_workers_and_routes_docker_helper(self):
+        script = step_script(WORKFLOW, "Check host capacity")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            helper = root / ".github/scripts/e2e_worker_capacity.py"
+            helper.parent.mkdir(parents=True)
+            helper.write_text(
+                "import os, sys\nfrom pathlib import Path\n"
+                "Path(os.environ['GITHUB_OUTPUT']).write_text(f'workers=docker:{sys.argv[1:]}\\n')\n",
+                encoding="utf-8",
+            )
+            for backend, requested, expected in (
+                ("runfield", "", "workers=40"),
+                ("runfield", "16", "workers=16"),
+                ("docker", "6", "workers=docker:['--requested', '6']"),
+            ):
+                output = root / f"out-{backend}-{requested or 'default'}"
+                result = subprocess.run(
+                    ["bash", "-c", script], cwd=root, capture_output=True, text=True, check=False,
+                    env={**os.environ, "BACKEND": backend, "REQUESTED_WORKERS": requested, "GITHUB_OUTPUT": str(output)},
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(output.read_text().strip(), expected)
+
+    def test_runfield_launch_uses_prebuilt_worker_queue_and_materialized_tasks(self):
+        step = workflow_step(WORKFLOW, "Run Harbor benchmark")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            resolver = root / ".github/scripts/runfield_resolve_toolkits.py"
+            resolver.parent.mkdir(parents=True)
+            resolver.write_text("print('claude-code-toolkit')\n")
+            script = """
+timeout() {
+    [[ "$HARBOR_TASK_IMAGE_REQUIRE_PREBUILT" == 1 &&
+       "$HARBOR_TASK_IMAGE_REGISTRY_TYPE" == runfield &&
+       "$HARBOR_NATIVE_CONCURRENCY" == 0 &&
+       "$RUNFIELD_TOOLKITS" == claude-code-toolkit ]] || return 1
+    [[ ",$HARBOR_RETRY_EXCLUDE_EXCEPTIONS," == *,AgentTimeoutError,* &&
+       ",$HARBOR_RETRY_EXCLUDE_EXCEPTIONS," == *,VerifierTimeoutError,* ]] || return 1
+    [[ "$*" == *"scripts/run_fleet.sh --taskset $RUNFIELD_DATASET_PATH --agent claude-code --workers 1 --task fix-git"* ]]
+}
+""" + step["run"]
+            subprocess.run(
+                ["bash", "-c", script], cwd=root, check=True, capture_output=True,
+                env={**os.environ, **step["env"], "HARBOR_ENVIRONMENT_TYPE": "runfield",
+                     "RUNFIELD_USER": "fake", "RUNFIELD_PASSWORD": "fake",
+                     "API_KEY": "fake", "RUNFIELD_DATASET_PATH": str(root / "tasks"),
+                     "AGENT": "claude-code", "WORKERS": "1", "TASKS": "fix-git",
+                     "RUNNER_TEMP": tmp, "GITHUB_OUTPUT": str(root / "output")},
+            )
+            self.assertEqual((root / "output").read_text(), "status=0\n")
+
+    def test_schedule_keeps_docker_and_full_runfield_dispatch_matches_image_sync(self):
+        image_workflow = ROOT / ".github/workflows/harbor-terminalbench-images.yml"
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / "output"
+            env = {**os.environ, "GITHUB_OUTPUT": str(output), "RUNNER_TEMP": tmp,
+                   "RUN_ID": "test", "GITHUB_WORKSPACE": str(ROOT), "EVENT_NAME": "schedule",
+                   "INPUT_TASKS": ""}
+            subprocess.run(["bash", "-c", step_script(WORKFLOW, "Resolve run parameters")],
+                           env=env, cwd=ROOT, check=True, capture_output=True)
+            params = dict(line.split("=", 1) for line in output.read_text().splitlines())
+            subprocess.run(["bash", "-c", step_script(image_workflow, "Resolve image task list")],
+                           env=env, cwd=ROOT, check=True)
+            self.assertEqual(params["backend"], "docker")
+            self.assertEqual(params["tasks"], "")
+            self.assertEqual(int(params["expected_trials"]), 89)
+
+            dispatch_all_output = Path(tmp) / "dispatch-all-output"
+            subprocess.run(
+                ["bash", "-c", step_script(WORKFLOW, "Resolve run parameters")],
+                env={**env, "GITHUB_OUTPUT": str(dispatch_all_output), "EVENT_NAME": "workflow_dispatch",
+                     "INPUT_BACKEND": "runfield", "INPUT_TASKS": "all"},
+                cwd=ROOT, check=True, capture_output=True,
+            )
+            dispatch_all = dict(line.split("=", 1) for line in dispatch_all_output.read_text().splitlines())
+            tasks = dispatch_all["tasks"].split(",")
+            self.assertEqual(tasks, (Path(tmp) / "runfield-image-tasks.txt").read_text().splitlines())
+            self.assertEqual(len(tasks), int(dispatch_all["expected_trials"]))
+            self.assertEqual(len(tasks), 86)
+            self.assertIn("fix-git", tasks)
+            self.assertTrue({"install-windows-3.11", "qemu-alpine-ssh", "qemu-startup"}.isdisjoint(tasks))
+
+    def test_task_selection_cannot_inject_workflow_outputs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / "output"
+            result = subprocess.run(
+                ["bash", "-c", step_script(WORKFLOW, "Resolve run parameters")],
+                env={**os.environ, "GITHUB_OUTPUT": str(output), "RUN_ID": "test",
+                     "GITHUB_WORKSPACE": str(ROOT), "EVENT_NAME": "workflow_dispatch",
+                     "INPUT_TASKS": "fix-git\nbackend=runfield", "INPUT_BACKEND": "docker"},
+                cwd=ROOT, capture_output=True, check=False,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertFalse(output.exists())
+
     def test_publishes_redacted_joint_artifact_with_gate_fallback(self):
         script = step_script(WORKFLOW, "Publish run summary")
         joint = (ROOT / ".github/scripts/tests/fixtures/harbor-joint-summary.md").read_text()
@@ -100,6 +228,7 @@ class E2eValidationWorkflowTest(unittest.TestCase):
                     ["bash", "-c", script], cwd=root,
                     env={**os.environ, "PATH": f"{binaries}:{os.environ['PATH']}",
                          "PYTHON_BIN": "python3.12", "RUNNER_TEMP": str(temp),
+                         "BACKEND": "docker",
                          "GITHUB_ENV": str(env_file)},
                     capture_output=True, text=True, check=False,
                 )
