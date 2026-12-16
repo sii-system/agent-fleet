@@ -217,7 +217,7 @@ while true; do
 
   mkdir -p "$task_jobs_root"
   rm -f "$early_stop_reason_file"
-  printf '%s\t%s\t%s\n' "$task_index" "$task_name" "$BASHPID" > "$CURRENT_FILE"
+  printf '%s\t%s\t%s\n' "$task_index" "$task_name" "${BASHPID:-$$}" > "$CURRENT_FILE"
   log_msg "starting task ${task_index}: $task_name"
   # Dry-run does not create agent JSONL logs; starting the tailer there leaves
   # a waiting Python process behind after the worker exits.
