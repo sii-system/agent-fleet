@@ -12,7 +12,7 @@ from pathlib import Path
 from .adapter import materialize, task_name
 from .dataset import BENCHMARKS, COMPONENT, digest, load_tasks
 from .preflight import environment_marker
-from .source import validate_runtime
+from .source import RUNTIME_VERSION, runtime_path, validate_runtime
 
 REPO = Path(__file__).resolve().parents[4]
 
@@ -79,13 +79,13 @@ def main():
     if args.backend not in ("kubevirt", "docker"):
         cli.error("HARBOR_WAA_BACKEND must be kubevirt or docker")
     environment_marker(Path(sys.prefix), REPO / "Tasks/WindowsAgentArena/uv.lock")
-    runtime = (args.runtime or args.cache / "runtime" / BENCHMARKS[args.benchmark]["revision"]).resolve()
-    pcagent_runtime = runtime if args.benchmark == "waa-v2" else args.cache / "runtime" / BENCHMARKS["waa-v2"]["revision"]
+    runtime = (args.runtime or runtime_path(args.cache, args.benchmark)).resolve()
+    pcagent_runtime = runtime if args.benchmark == "waa-v2" else runtime_path(args.cache, "waa-v2")
     validate_runtime(runtime, benchmark=args.benchmark)
     validate_runtime(pcagent_runtime)
     tasks = load_tasks(runtime / "client", benchmark=args.benchmark, domains=args.domain,
                        task_ids=[name for item in args.task for name in item.split(",")])
-    dataset = args.cache / "tasks" / args.benchmark / digest(Path(__file__).with_name("adapter.py"))[:12]
+    dataset = args.cache / f"tasks-v{RUNTIME_VERSION}" / args.benchmark / digest(Path(__file__).with_name("adapter.py"))[:12]
     cmd = command(args, dataset, tasks, runtime, pcagent_runtime)
     if args.dry_run:
         # Harbor options can contain credentials; do not render them.

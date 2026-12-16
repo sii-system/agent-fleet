@@ -10,7 +10,7 @@ import sys
 from pathlib import Path
 
 from .dataset import BENCHMARKS, digest
-from .source import prepare
+from .source import prepare, runtime_path
 
 
 def main():
@@ -33,11 +33,11 @@ def main():
             subprocess.run(["git", "init", str(source)], check=True)
             subprocess.run(["git", "-C", str(source), "fetch", "--depth=1", release["url"], release["revision"]], check=True)
             subprocess.run(["git", "-C", str(source), "checkout", "--detach", "FETCH_HEAD"], check=True)
-        runtime = prepare(source, args.cache / "runtime" / release["revision"], benchmark=benchmark)
+        runtime = prepare(source, runtime_path(args.cache, benchmark), benchmark=benchmark)
         # Native packages have the same names across releases; isolate imports.
         subprocess.run([sys.executable, "-m", "waa_benchmark.preflight", "--benchmark", benchmark,
                         "--runtime", str(runtime), "--pcagent-runtime",
-                        str(args.cache / "runtime" / BENCHMARKS["waa-v2"]["revision"])], check=True)
+                        str(runtime_path(args.cache, "waa-v2"))], check=True)
     packages = {dist.metadata["Name"]: dist.version for dist in importlib.metadata.distributions()}
     (Path(sys.prefix) / ".agent-fleet-waa.json").write_text(json.dumps({
         "version": 1, "lock_sha256": digest(args.lockfile), "packages": packages,

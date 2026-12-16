@@ -12,7 +12,7 @@ a fresh Windows VM on KubeVirt or Docker/Dockur; `WAAAgent` executes PC-Agent or
 owns scheduling, phase timeouts, retries, resume, and result reporting.
 
 PC-Agent comes from the pinned V2 client and can drive either release. On original
-WAA it is an alternative to Microsoft's Navi baseline. Native task setup, getters,
+WAA it is an alternative to Microsoft's Navi baseline. Native task setup,
 postconfig, metric composition, and infeasible-task scoring remain unchanged.
 The standard `examples` and `test_all.json` are used; V2's pinned release does not
 include the `examples_noctxt` directory mentioned by upstream.
@@ -28,6 +28,10 @@ Python 3.12 environment and both upstream clients explicitly:
 ./Tasks/WindowsAgentArena/setup.sh --benchmark waa --source /data/WindowsAgentArena
 ./Tasks/WindowsAgentArena/setup.sh --benchmark waa-v2 --source /data/WindowsAgentArena-V2
 ```
+
+Rerun setup after upgrading the PDF and archive dependencies. Setup reuses pinned
+sources and prepares fresh clients under `runtime-v2/`. The launcher generates
+datasets under `tasks-v2/` so older caches can stay in place.
 
 Setup validates all native setup/getter/metric imports without VM or model traffic.
 Dependencies are declared in `pyproject.toml`; `uv sync` creates a local, ignored
@@ -206,8 +210,8 @@ not prevent VM cleanup; host-native trajectories remain in `agent/native/`.
 export PYTHONPATH="$PWD:$PWD/Agents/utils/common/Harbor:$PWD/Tasks/WindowsAgentArena/src"
 export PYTHONDONTWRITEBYTECODE=1 HARBOR_KUBEVIRT_GUEST_PROTOCOL=waa HARBOR_KUBEVIRT_EXTRA_PORTS=9222,8080
 WAA_ENV=$HOME/.cache/agent-fleet/waa/venv
-WAA_RUNTIME=$HOME/.cache/agent-fleet/waa/runtime/6d39ed88c545a0d40a7a02e39b928e278df7332b
-WAA_PC_RUNTIME=$HOME/.cache/agent-fleet/waa/runtime/2927fe55005d1be75d5a9188c0045f73ba28d192
+WAA_RUNTIME=$HOME/.cache/agent-fleet/waa/runtime-v2/6d39ed88c545a0d40a7a02e39b928e278df7332b
+WAA_PC_RUNTIME=$HOME/.cache/agent-fleet/waa/runtime-v2/2927fe55005d1be75d5a9188c0045f73ba28d192
 "$WAA_ENV/bin/python" -m waa_benchmark.adapter --benchmark waa --runtime "$WAA_RUNTIME" --output-dir /data/harbor/waa
 "$WAA_ENV/bin/harbor" run --path /data/harbor/waa \
   --agent Agents.WindowsAgentArena.agent:WAAAgent --model your-vision-model \
@@ -218,8 +222,9 @@ WAA_PC_RUNTIME=$HOME/.cache/agent-fleet/waa/runtime/2927fe55005d1be75d5a9188c004
 Direct Harbor runs require the same cluster and `OPENAI_*` settings. For V2 use
 `--benchmark waa-v2` and `WAA_PC_RUNTIME` for both runtime paths. The custom verifier
 is required: fallback `test.bat` fails without a reward when it is omitted. Native
-verification uses the agent's shared VM. Prepared clients change import loading
-(lazy metric/getter exports and deferred unused OCR); KubeVirt replaces QEMU lifecycle
+verification uses the agent's shared VM. Prepared clients load metrics, getters and
+unused OCR lazily. The VS Code metric uses `pypdf` and the archive getter checks
+data integrity before listing members with py7zr 1.x. KubeVirt replaces QEMU lifecycle
 and captures screenshots through guest HTTP. Identify the backend and image version
 when reporting benchmark scores.
 

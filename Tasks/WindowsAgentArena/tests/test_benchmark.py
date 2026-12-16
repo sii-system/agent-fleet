@@ -20,7 +20,7 @@ sys.path.insert(0, str(REPO / 'Agents/utils/common/Harbor'))
 from waa_benchmark.dataset import digest, load_tasks
 from waa_benchmark.desktop import GuestHTTP
 from waa_benchmark.launch import command, parser
-from waa_benchmark.source import lazy_exports, validate_runtime
+from waa_benchmark.source import RUNTIME_VERSION, lazy_exports, validate_runtime
 from waa_benchmark.worker import NativeSession
 
 from Agents.WindowsAgentArena.agent import load_agent
@@ -92,7 +92,7 @@ class Fixture(unittest.TestCase):
 
     def test_runtime_integrity_rejects_extra_files_and_modified_hashes(self):
         from waa_benchmark.dataset import UPSTREAM_REVISION
-        (self.root / 'runtime.json').write_text(json.dumps({'version': 1, 'revision': UPSTREAM_REVISION,
+        (self.root / 'runtime.json').write_text(json.dumps({'version': RUNTIME_VERSION, 'revision': UPSTREAM_REVISION,
             'files': {str(p.relative_to(self.root)): digest(p) for p in self.root.rglob('*') if p.is_file()}}))
         validate_runtime(self.root)
         (self.root / 'unexpected').write_text('extra')
@@ -130,6 +130,8 @@ class SourceTests(unittest.TestCase):
             (getters / "__init__.py").write_text("def get_rule():\n    return 1\n")
             original = "import easyocr\ndef compare_image_text():\n    reader = easyocr.Reader(['en'])\n    return reader\n"
             (metrics / "docs.py").write_text(original)
+            (metrics / "vscode.py").write_text("import PyPDF2\n")
+            (getters / "fileexplorer.py").write_text("        for i in z.readall():\n            pass\n")
             (checkout / "LICENSE").write_text("Fixture license")
             (checkout / ".gitignore").write_text("*.ignored\n")
             subprocess.run(["git", "init", "--quiet", str(checkout)], check=True)
