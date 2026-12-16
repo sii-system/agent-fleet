@@ -1,5 +1,6 @@
 """Identity from original task inputs, shared by cache and image preparation."""
 
+import hashlib
 from pathlib import Path
 
 try:
@@ -18,6 +19,13 @@ def image_identity(environment_dir: Path, *, docker_image: str | None = None) ->
     Renderer output, runtime assets, mirrors, and every other build-time
     mutation are forbidden identity inputs. Any such dependency is a P0 bug.
     """
+    # Harbor ignores docker_image when even one ancillary file is present.
+    # A stand-alone image task must still change identity when its source changes.
+    if docker_image and not any(
+        (environment_dir / name).is_file()
+        for name in ("Dockerfile", "docker-compose.yml", "docker-compose.yaml")
+    ):
+        return hashlib.sha256(docker_image.encode()).hexdigest()
     return environment_content_hash(
         environment_dir,
         docker_image=docker_image,

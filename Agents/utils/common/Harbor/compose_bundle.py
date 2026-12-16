@@ -18,7 +18,7 @@ import hashlib
 import json
 import os
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -360,6 +360,11 @@ class BundleSpec:
     def task_identity(self) -> str:
         return self.task_dir.name
 
+    def image_context(self, service: ServiceSpec) -> Path:
+        if self.definition_kind == "separate-verifier":
+            return self.task_dir / ("tests" if service.name == "verifier" else "environment")
+        return self.environment_dir
+
     @property
     def definition_identity(self) -> str:
         return _digest(self.identity_payload())
@@ -686,27 +691,75 @@ def _load_compose(path: Path) -> dict[str, Any]:
     return loaded
 
 
-def resolve_bundle_spec(task_dir: Path) -> BundleSpec:
+def _image_reference(ref: object) -> str | None:
+    if ref is None:
+        return None
+    if (not isinstance(ref, str) or not ref or ref.startswith("-")
+            or "://" in ref or any(c.isspace() for c in ref)):
+        raise ValueError("expected a single OCI image reference")
+    return ref
+
+
+def external_task_image(task_dir: Path) -> str | None:
+    """Read the fallback for tasks with neither Dockerfile nor Compose."""
+    import tomllib
+
+    with (task_dir / "task.toml").open("rb") as handle:
+        config = tomllib.load(handle)
+    return _image_reference(config.get("environment", {}).get("docker_image"))
+
+
+def resolve_runfield_bundle(task_dir: Path) -> BundleSpec:
+    """Harbor 0.18 creates a second sandbox from tests/ for separate verifiers."""
+    import tomllib
+
+    bundle = resolve_bundle_spec(task_dir, allow_external=True)
+    with (task_dir / "task.toml").open("rb") as handle:
+        verifier = tomllib.load(handle).get("verifier", {})
+    config = verifier.get("environment")
+    if config is None and verifier.get("environment_mode") != "separate":
+        return bundle
+    tests = task_dir / "tests"
+    dockerfile = tests / "Dockerfile"
+    source = _image_reference((config or {}).get("docker_image"))
+    if not dockerfile.is_file() and config is None:
+        # A separate verifier without its own definition reuses the main image.
+        return bundle
+    if not dockerfile.is_file() and not source:
+        raise ValueError(f"missing separate verifier image under {tests}")
+    service = replace(
+        bundle.services["main"], name="verifier", aliases=["verifier"],
+        build=BuildSpec(tests, dockerfile, {}) if dockerfile.is_file() else None,
+        source_image=None if dockerfile.is_file() else source,
+    )
+    return replace(
+        bundle, definition_kind="separate-verifier", environment_dir=task_dir,
+        services={"main": bundle.services["main"], "verifier": service},
+    )
+
+
+def resolve_bundle_spec(task_dir: Path, *, allow_external: bool = False) -> BundleSpec:
     task_dir = task_dir.resolve()
     environment_dir = (task_dir / "environment").resolve()
     if not (task_dir / "task.toml").is_file():
         raise ValueError(f"task.toml not found under {task_dir}")
-    if not environment_dir.is_dir():
+    if not environment_dir.is_dir() and not allow_external:
         raise ValueError(f"environment directory not found under {task_dir}")
 
     compose_path = _compose_path(environment_dir)
     if compose_path is None:
         dockerfile = environment_dir / "Dockerfile"
-        if not dockerfile.is_file():
+        source = external_task_image(task_dir) if allow_external and not dockerfile.is_file() else None
+        if not dockerfile.is_file() and not source:
             raise ValueError(f"Dockerfile not found under {environment_dir}")
         main = ServiceSpec(
             name="main",
-            build=BuildSpec(
+            build=None if source else BuildSpec(
                 context_dir=environment_dir,
                 dockerfile=dockerfile,
                 args={},
             ),
-            source_image=None,
+            source_image=source,
             entrypoint=None,
             entrypoint_present=False,
             command=None,
@@ -729,7 +782,7 @@ def resolve_bundle_spec(task_dir: Path) -> BundleSpec:
         return BundleSpec(
             task_dir=task_dir,
             environment_dir=environment_dir,
-            definition_kind="dockerfile",
+            definition_kind="external" if source else "dockerfile",
             main_service="main",
             services={"main": main},
             requirements={
@@ -743,7 +796,7 @@ def resolve_bundle_spec(task_dir: Path) -> BundleSpec:
                 "privileged": False,
                 "unsupported_features": [],
             },
-            normalization_backend="implicit-dockerfile",
+            normalization_backend="implicit-image" if source else "implicit-dockerfile",
         )
 
     compose = _load_compose(compose_path)

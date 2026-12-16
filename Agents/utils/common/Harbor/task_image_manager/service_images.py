@@ -22,7 +22,7 @@ else:
     from harbor_environment_adapters.core import config as backend_config
 
 
-from .build_engine import build_image, inspect_external_image
+from .build_engine import build_image, inspect_external_image, mirror_image_ref
 from .image_build_state import (
     atomic_write_json,
     exclusive_image_build_lock,
@@ -127,18 +127,23 @@ def _service_image_inputs(
         }
         # P0 invariant: image identity comes only from the original static task
         # environment. Including renderer/runtime/mirror mutations is a P0 bug.
-        identity = image_identity(bundle.environment_dir)
+        identity = image_identity(bundle.image_context(service))
         return identity, declared_build_args, effective_build_args, None, None
     if not service.source_image:
         raise ValueError(f"service {service.name!r} has no build or source image")
-    resolved_ref, source_digest = inspect_external_image(
-        service.source_image,
-        dockerhub_mirror_prefix,
-        platform,
-        dry_run=dry_run,
-    )
+    if bundle.definition_kind in {"external", "separate-verifier"}:
+        # Resolve the source digest only after a miss in the Runfield catalog.
+        resolved_ref = mirror_image_ref(service.source_image, dockerhub_mirror_prefix, set())
+        source_digest = None
+    else:
+        resolved_ref, source_digest = inspect_external_image(
+            service.source_image,
+            dockerhub_mirror_prefix,
+            platform,
+            dry_run=dry_run,
+        )
     identity = image_identity(
-        bundle.environment_dir,
+        bundle.image_context(service),
         docker_image=service.source_image,
     )
     return identity, {}, {}, resolved_ref, source_digest
@@ -181,10 +186,10 @@ def prepare_service_image(
         if existing is not None:
             if getattr(args, "validate_image_hash", True):
                 identity = (
-                    image_identity(bundle.environment_dir)
+                    image_identity(bundle.image_context(service))
                     if service.build is not None
                     else image_identity(
-                        bundle.environment_dir, docker_image=service.source_image
+                        bundle.image_context(service), docker_image=service.source_image
                     )
                 )
                 expected_tag = target.tag(service.name, identity)
@@ -340,6 +345,9 @@ def prepare_service_image(
         if service.build is None:
             if not resolved_external_ref:
                 raise RuntimeError("external service resolved without an image ref")
+            if bundle.definition_kind in {"external", "separate-verifier"}:
+                resolved_external_ref, source_digest = publisher.pin_external(resolved_external_ref)
+                artifact["source_manifest_digest"] = source_digest
             inspected = publisher.copy(resolved_external_ref, tag_ref)
         else:
             log(

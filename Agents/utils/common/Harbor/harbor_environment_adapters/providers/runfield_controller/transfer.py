@@ -9,6 +9,7 @@ No transfer, preparation, or cleanup step executes a guest program.
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 import posixpath
 import shutil
@@ -32,16 +33,20 @@ def _remote_path(value: str) -> str:
     return normalized
 
 
-def _validated_tar_member(member: tarfile.TarInfo) -> tarfile.TarInfo | None:
+def _validated_tar_member(
+    member: tarfile.TarInfo, *, skip_absolute_symlinks: bool = False
+) -> tarfile.TarInfo | None:
     """Reject traversal and escaping links; skip devices and FIFOs."""
-    if member.isdev() or member.isfifo():
-        return None
     name = PurePosixPath(member.name)
     if name.is_absolute() or ".." in name.parts:
         raise ValueError("transfer archive contains an unsafe member path")
+    if member.isdev() or member.isfifo():
+        return None
     if member.issym() or member.islnk():
         link = PurePosixPath(member.linkname)
         if link.is_absolute():
+            if skip_absolute_symlinks and member.issym():
+                return None
             raise ValueError("transfer archive contains an absolute link")
         base = name.parent if member.issym() else PurePosixPath(".")
         resolved = posixpath.normpath(str(base / link))
@@ -103,12 +108,16 @@ def _extract_directory(
     *, source_name: str = ".", container_root: bool = False,
 ) -> None:
     """Validate into host staging before merging a Docker directory archive."""
+    if target.is_symlink():
+        raise ValueError("Runfield directory output link escapes its collection directory")
     target.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".harbor-runfield-extract-", dir=target.parent) as temporary:
         staging = Path(temporary)
         with tarfile.open(archive_path, "r:*") as archive:
             members = []
-            for item in archive.getmembers():
+            skipped_links = 0
+            entries = archive.getmembers()
+            for item in entries:
                 if container_root:
                     # Moby rebases a root export to / and /path. Rebase only
                     # this explicit request into host staging; keep traversal
@@ -117,15 +126,23 @@ def _extract_directory(
                     item.name = item.name.removeprefix("/") or "."
                     if item.islnk():
                         item.linkname = item.linkname.removeprefix("/") or "."
-                if (member := _validated_tar_member(item)) is not None:
+                member = _validated_tar_member(
+                    item, skip_absolute_symlinks=not container_root
+                )
+                if member is not None:
                     members.append(member)
-            if sum(member.size for member in members) > maximum_bytes:
-                raise ValueError("Runfield directory download exceeds configured limit")
+                elif item.issym():
+                    skipped_links += 1
             if source_name != "." and any(
-                not PurePosixPath(member.name).is_relative_to(source_name)
-                for member in members
+                not PurePosixPath(item.name).is_relative_to(source_name) for item in entries
             ):
                 raise ValueError("Runfield directory archive has an unexpected root")
+            if skipped_links:
+                logging.getLogger(__name__).warning(
+                    "Skipped %d absolute symlink(s) in Runfield directory download", skipped_links
+                )
+            if sum(member.size for member in members) > maximum_bytes:
+                raise ValueError("Runfield directory download exceeds configured limit")
             archive.extractall(staging, members=members, filter=_extract_filter)
         source = staging / source_name
         if not source.is_dir() or source.is_symlink():
@@ -135,16 +152,20 @@ def _extract_directory(
         # Resolve after all entries exist so link chains are checked as well.
         export_root = source.resolve()
         output_root = target.resolve()
-        for member in members:
+        # Check the actual staged tree, including implicit directories and
+        # paths reached through aliases during tar extraction.
+        for path in source.rglob("*"):
             # Existing collection output can contain links from an earlier
             # download; those must not redirect this merge into host siblings.
-            destination = target / (staging / member.name).relative_to(source)
+            destination = target / path.relative_to(source)
             if not destination.resolve().is_relative_to(output_root):
                 raise ValueError("Runfield directory output link escapes its collection directory")
-            if member.issym():
+            if destination.is_file() and destination.stat().st_nlink > 1:
+                raise ValueError("Runfield directory output file has existing hardlinks")
+            if path.is_symlink():
                 try:
-                    resolved = (staging / member.name).resolve()
-                    exported_link = (destination.parent / os.readlink(staging / member.name)).resolve()
+                    resolved = path.resolve()
+                    exported_link = (destination.parent / os.readlink(path)).resolve()
                 except (OSError, RuntimeError) as error:
                     raise ValueError("Runfield directory archive contains an invalid link") from error
                 if not resolved.is_relative_to(export_root) or not exported_link.is_relative_to(output_root):
@@ -192,6 +213,8 @@ class RunfieldTransferMixin:
             )
 
     async def download_file(self, source_path: str, target_path: Path | str) -> None:
+        if not self._sandbox_id:
+            raise FileNotFoundError("Runfield Sandbox is not running")
         source = _remote_path(source_path)
         if getattr(self, "_harbor_dirs_prepared", True) is False:
             await self._prepare_harbor_directories()
@@ -222,6 +245,8 @@ class RunfieldTransferMixin:
                 staged.replace(target)
 
     async def download_dir(self, source_dir: str, target_dir: Path | str) -> None:
+        if not self._sandbox_id:
+            raise FileNotFoundError("Runfield Sandbox is not running")
         source = _remote_path(source_dir)
         if getattr(self, "_harbor_dirs_prepared", True) is False:
             await self._prepare_harbor_directories()

@@ -26,7 +26,13 @@ if not __package__:
 
 from . import task_cli
 from .build_engine.frontend import FrontendBuildError
+from .registry import is_runfield_registry
 from .task_preparation import prepare_task_images
+
+if __package__.startswith("Agents."):
+    from ..compose_bundle import external_task_image
+else:
+    from compose_bundle import external_task_image
 
 PREFIX = "HARBOR_TASK_IMAGE_"
 
@@ -140,7 +146,10 @@ def parse_args(argv=None):
     ]
     if args.dry_run:
         options.append("--dry-run")
-    if args.reuse_local_upload_cache:
+    require_prebuilt = (
+        "--require-prebuilt" in task_options or setting("REQUIRE_PREBUILT", "0").lower() in {"1", "true"}
+    )
+    if args.reuse_local_upload_cache and not (is_runfield_registry() and require_prebuilt):
         options.append("--reuse-local-upload-cache")
     if args.skip_hash_verification:
         options.append("--skip-hash-verification")
@@ -160,7 +169,7 @@ def discover_tasks(root: Path):
         elif not any(
             (task / "environment" / name).is_file()
             for name in ("Dockerfile", "docker-compose.yml", "docker-compose.yaml")
-        ):
+        ) and not (is_runfield_registry() and external_task_image(task)):
             skipped.append(f"{task.name}\tmissing-environment-definition")
         else:
             tasks.append(task)

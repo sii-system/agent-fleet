@@ -74,15 +74,30 @@ class WorkflowPolicyTest(unittest.TestCase):
                 self.assertEqual(set(workflow["on"]), {"workflow_dispatch", "schedule"})
                 self.assertEqual(workflow["permissions"], {"contents": "read"})
                 self.assertIs(workflow["concurrency"]["cancel-in-progress"], False)
-                for job in workflow["jobs"].values():
-                    self.assertIn("bare-metal", job["runs-on"])
+                for job_id, job in workflow["jobs"].items():
+                    self.assertEqual(job["environment"], "self-hosted-env")
                     steps = job["steps"]
-                    names = [step.get("name") for step in steps]
-                    self.assertLess(names.index("Clean up"), names.index("Stage and redact artifacts"))
-                    self.assertLess(names.index("Stage and redact artifacts"), names.index("Upload run artifacts"))
-                    upload = next(step for step in steps if step.get("id") == "artifacts")
-                    self.assertIn("steps.stage.outcome == 'success'", upload["if"])
-                    self.assertEqual(steps[-1]["if"], "always()")
+                    uploads = [s for s in steps if s.get("uses", "").startswith("actions/upload-artifact@")]
+                    if job_id == "prepare":
+                        # Only the short-lived task definitions may bypass run log redaction.
+                        self.assertIn("bare-metal", job["runs-on"])
+                        (selection,) = uploads
+                        self.assertEqual(selection["with"]["path"], "${{ runner.temp }}/selection.tar")
+                        self.assertEqual(selection["with"]["retention-days"], 1)
+                    elif job_id == "cleanup-images":
+                        self.assertIn("container", job["runs-on"])
+                        self.assertFalse(uploads)
+                        self.assertIn("always()", job["if"])
+                    else:
+                        self.assertIn("bare-metal", job["runs-on"])
+                        self.assertIn("container", job["runs-on"])
+                        names = [step.get("name") for step in steps]
+                        self.assertLess(names.index("Clean up"), names.index("Stage and redact artifacts"))
+                        self.assertLess(names.index("Stage and redact artifacts"), names.index("Upload run artifacts"))
+                        (upload,) = uploads
+                        self.assertIn("steps.stage.outcome == 'success'", upload["if"])
+                        self.assertEqual(upload["with"]["path"], "${{ env.staged }}")
+                        self.assertEqual(steps[-1]["if"], "always()")
                     for step in steps:
                         code = "\n".join(
                             line for line in step.get("run", "").splitlines()

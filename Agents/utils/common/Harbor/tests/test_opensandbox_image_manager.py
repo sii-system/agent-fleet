@@ -1602,6 +1602,59 @@ networks:
             "local-frontend=oci-layout:///cache/frontend@sha256:" + "0" * 64,
         )
 
+    def test_transient_hub_failure_retries_only_build_with_remaining_budget(self):
+        reset = (
+            'ERROR: failed to build: failed to solve: failed to copy: httpReadSeeker: '
+            'failed open: failed to do request: Get "https://production.cloudfront.docker.com/blob": '
+            'read tcp 192.0.2.1:1234->192.0.2.2:443: read: connection reset by peer'
+        )
+        executor = "task_image_manager.build_engine.executor"
+
+        def run_case(failure, budget, second_code, expected):
+            budgets = []
+
+            def launch(_command, *, stdout, **_kwargs):
+                def wait(timeout):
+                    budgets.append(timeout)
+                    print(failure, file=stdout, flush=True)
+                    return 1 if len(budgets) == 1 else second_code
+
+                return Mock(wait=wait)
+
+            with (
+                tempfile.TemporaryDirectory() as tmp,
+                patch(executor + ".subprocess.run", return_value=Mock(returncode=0)),
+                patch(executor + ".subprocess.Popen", side_effect=launch),
+                patch(executor + ".time.sleep"),
+                patch(executor + ".time.monotonic", side_effect=[0, 5, 7]),
+            ):
+                root = Path(tmp)
+                build = {
+                    "environment_dir": root, "dockerfile": root / "Dockerfile",
+                    "archive_path": root / "image.oci.tar", "log_path": root / "build.log",
+                    "platform": "linux/amd64", "timeout_sec": budget, "build_args": {},
+                }
+                if len(expected) == 2 and second_code == 0:
+                    run_build(**build)
+                else:
+                    with self.assertRaisesRegex(RuntimeError, "failed with exit code"):
+                        run_build(**build)
+                self.assertEqual(budgets, expected)
+
+        run_case(reset, 60, 0, [60, 53])
+        run_case(reset, 60, 1, [60, 53])
+        run_case(reset, 6, 0, [6])
+        run_case(reset + "\nERROR: failed to solve: bad Dockerfile", 60, 0, [60])
+        request = (
+            'ERROR: failed to build: failed to solve: DeadlineExceeded: failed to do request: '
+            'Head "https://registry-1.docker.io/v2/library/buildpack-deps/manifests/jammy": '
+        )
+        run_case(request + "dial tcp 192.0.2.1:443: i/o timeout", 60, 0, [60, 53])
+        run_case(request + "net/http: TLS handshake timeout", 60, 1, [60, 53])
+        run_case(request + "context deadline exceeded", 60, 0, [60, 53])
+        run_case(request + "403 Forbidden", 60, 0, [60])
+        run_case(request.replace("registry-1.docker.io", "other.example") + "i/o timeout", 60, 0, [60])
+
     def test_interrupted_build_terminates_detached_process_group(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

@@ -482,11 +482,15 @@ class RunfieldExecutionMixin:
         effective_env = self._merge_env(env)
         if effective_env and VERIFIER_PATH_PREPEND_ENV in effective_env:
             effective_env = dict(effective_env)
-            prefix = effective_env.pop(VERIFIER_PATH_PREPEND_ENV, "").strip()
+            prefix = effective_env.pop(VERIFIER_PATH_PREPEND_ENV).strip()
             if prefix:
-                # Expand inside the Sandbox, where PATH belongs to the image
-                # or an explicit task override. Environment values are literal.
-                command = f'export PATH={shlex.quote(prefix)}:"$PATH";\n{command}'
+                # Keep paths out of argv. RuneBench's pgrep -f bun otherwise
+                # matches /home/ubuntu and kills the verifier's parent shell.
+                effective_env[VERIFIER_PATH_PREPEND_ENV] = prefix
+                command = (
+                    f'export PATH="${VERIFIER_PATH_PREPEND_ENV}:$PATH"; '
+                    f'unset {VERIFIER_PATH_PREPEND_ENV};\n{command}'
+                )
         needs_dir_bootstrap = (
             getattr(self, "_harbor_dirs_prepared", True) is False
         )

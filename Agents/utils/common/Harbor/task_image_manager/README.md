@@ -54,9 +54,10 @@ strategies, and the BuildKit frontend.
 For consumers that must never build, use `--require-prebuilt` or
 `HARBOR_TASK_IMAGE_REQUIRE_PREBUILT=1`. The manager resolves and validates the
 remote content-derived tag, writes the immutable Bundle, and fails on a cache
-miss. Prebuilt image resolution requires neither Docker nor Buildx. With
-`dataset_cli.py`, pass `--no-reuse-local-upload-cache` as well because the
-dataset entry point enables the local upload cache by default.
+miss. Prebuilt image resolution requires neither Docker nor Buildx. For
+prebuilt Runfield images, `dataset_cli.py` automatically disables its local
+upload cache. For other registries, pass `--no-reuse-local-upload-cache`
+with `--require-prebuilt`.
 
 `HARBOR_TASK_IMAGE_REGISTRY_TYPE=runfield` selects Runfield's authenticated
 `/api/artifacts` catalog instead of Harbor's `/api/v2.0` artifact endpoint.
@@ -66,6 +67,13 @@ server. Rollout workers use the request’s backend plan or
 `HARBOR_ENVIRONMENT_TYPE` before the listener default `RL_ENVIRONMENT_TYPE`.
 OpenSandbox still needs Skopeo to read the image entrypoint and command.
 For the internal Runfield HTTP endpoint, set `YICLOUD_HARBOR_TLS_VERIFY=0`.
+
+The [Random Bench runbook](../../../../../.github/harbor-runfield-nightly.md)
+covers the catalog, image sync, local replay and Docker-only exceptions.
+Runfield resolves image-only tasks through the same catalog as Dockerfile
+tasks. Separate verifiers have their own `verifier-<hash>` tag under the
+task repository. The runtime passes a digest override to Harbor without
+rewriting downloaded task definitions.
 
 ## Task CLI
 

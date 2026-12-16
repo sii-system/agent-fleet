@@ -16,6 +16,72 @@ from harbor_environment_adapters.providers.runfield_controller import transfer
 
 
 class RunfieldExportLinkTests(unittest.TestCase):
+    def test_verifier_download_skips_absolute_symlink_and_keeps_reward(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            archive, target = root / "input.tar", root / "output"
+            with tarfile.open(archive, "w") as tar:
+                link = tarfile.TarInfo("verifier/skill_tracking.json")
+                link.type, link.linkname = tarfile.SYMTYPE, "/logs/tracking/skill_tracking.json"
+                tar.addfile(link)
+                reward = tarfile.TarInfo("verifier/reward.txt")
+                reward.size = 1
+                tar.addfile(reward, io.BytesIO(b"1"))
+            with self.assertLogs(transfer.__name__, level="WARNING") as logs:
+                transfer._extract_directory(archive, target, source_name="verifier")
+            self.assertIn("Skipped 1 absolute symlink", logs.output[0])
+            self.assertEqual([p.name for p in target.iterdir()], ["reward.txt"])
+            self.assertEqual((target / "reward.txt").read_bytes(), b"1")
+
+    def test_skipped_links_cannot_bypass_member_validation_or_redirect_output(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            archive, target = root / "input.tar", root / "output"
+            for name, kind in (
+                ("verifier/../outside", tarfile.SYMTYPE),
+                ("/absolute", tarfile.SYMTYPE),
+                ("other/link", tarfile.SYMTYPE),
+                ("verifier/link", tarfile.LNKTYPE),
+            ):
+                with self.subTest(name=name), tarfile.open(archive, "w") as tar:
+                    link = tarfile.TarInfo(name)
+                    link.type, link.linkname = kind, "/outside"
+                    tar.addfile(link)
+                with self.assertRaises(ValueError):
+                    transfer._extract_directory(archive, target, source_name="verifier")
+                self.assertFalse(target.exists())
+            target.symlink_to(root, target_is_directory=True)
+            with tarfile.open(archive, "w") as tar:
+                tar.addfile(tarfile.TarInfo("verifier/outside"))
+            with self.assertRaisesRegex(ValueError, "collection directory"):
+                transfer._extract_directory(archive, target, source_name="verifier")
+            self.assertFalse((root / "outside").exists())
+
+    def test_merge_checks_actual_staged_paths_and_existing_hardlinks(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            archive, target = root / "input.tar", root / "output"
+            outside = root / "outside"
+            outside.write_bytes(b"protected")
+            (target / "logs").mkdir(parents=True)
+            with tarfile.open(archive, "w") as tar:
+                folder = tarfile.TarInfo("verifier/logs")
+                folder.type = tarfile.DIRTYPE
+                tar.addfile(folder)
+                alias = tarfile.TarInfo("verifier/alias")
+                alias.type, alias.linkname = tarfile.SYMTYPE, "logs"
+                tar.addfile(alias)
+                tar.addfile(tarfile.TarInfo("verifier/alias/file"))
+            destination = target / "logs/file"
+            destination.symlink_to(outside)
+            with self.assertRaisesRegex(ValueError, "collection directory"):
+                transfer._extract_directory(archive, target, source_name="verifier")
+            destination.unlink()
+            destination.hardlink_to(outside)
+            with self.assertRaisesRegex(ValueError, "hardlinks"):
+                transfer._extract_directory(archive, target, source_name="verifier")
+            self.assertEqual(outside.read_bytes(), b"protected")
+
     def test_links_escaping_exported_subtree_are_rejected_before_merge(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

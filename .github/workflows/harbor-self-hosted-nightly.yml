@@ -3,12 +3,24 @@ name: Harbor Random Bench Nightly
 "on":
   workflow_dispatch:
     inputs:
+      backend:
+        description: Sandbox backend
+        type: choice
+        default: runfield
+        options: [runfield, docker]
+      sample:
+        description: Number of random tasks to sample (default 10 for Runfield, 20 for Docker; max 20)
+        type: string
+        default: ""
+      workers:
+        description: Concurrency (defaults to RUNFIELD_NIGHTLY_WORKERS or 10)
+        type: string
       benchmark:
         description: Catalog benchmark to replay; empty selects randomly
         required: false
         type: string
       tasks:
-        description: Comma-separated CPU task names; empty samples up to 20 tasks
+        description: Comma-separated CPU task names (up to 20, overrides sample)
         required: false
         type: string
       revision:
@@ -27,18 +39,27 @@ permissions:
   contents: read
 
 concurrency:
-  group: harbor-self-hosted-nightly
+  group: ${{ (inputs.backend || 'runfield') == 'runfield' && 'harbor-self-hosted-nightly-runfield' || 'harbor-self-hosted-nightly' }}
   cancel-in-progress: false
+
+env:
+  BACKEND: ${{ inputs.backend || 'runfield' }}
 
 jobs:
   benchmark:
     name: Harbor self-hosted nightly
-    runs-on: [self-hosted, Linux, X64, bare-metal]
+    needs: prepare
+    if: >-
+      ${{ !cancelled() && (needs.prepare.result == 'success' ||
+          (needs.prepare.result == 'skipped' && (inputs.backend || 'runfield') == 'docker')) }}
+    runs-on: ${{ fromJSON((inputs.backend || 'runfield') == 'runfield' && '["self-hosted","Linux","X64","container"]' || '["self-hosted","Linux","X64","bare-metal"]') }}
     environment: self-hosted-env
     timeout-minutes: 480
-
+    env:
+      REPLAY_REVISION: ${{ inputs.revision && (needs.prepare.outputs.revision || inputs.revision) || '' }}
     steps:
-      - name: Repair stale Harbor artifact permissions
+      - &repair-stale
+        name: Repair stale Harbor artifact permissions
         # Checkout must recover even when a previous clean removed .git.
         working-directory: ${{ runner.temp }}
         env:
@@ -59,48 +80,62 @@ jobs:
           find -P "$ARTIFACT_DIR" -type d -exec chmod u+rwx -- {} \;
           find -P "$ARTIFACT_DIR" -type f -exec chmod u+rw -- {} +
 
-      - name: Check out repository
+      - &checkout
+        name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
           submodules: recursive
           persist-credentials: false
 
-      - name: Preserve nightly task selector
+      - &preserve
+        name: Preserve nightly control scripts
+        if: ${{ env.REPLAY_REVISION != '' }}
         run: |
           set -euo pipefail
-          selector="$(mktemp "$RUNNER_TEMP/harbor-nightly-select.XXXXXX.py")"
-          cp .github/scripts/harbor_nightly_select.py "$selector"
-          printf 'HARBOR_NIGHTLY_SELECTOR=%s\n' "$selector" >> "$GITHUB_ENV"
+          tar -cf "$RUNNER_TEMP/nightly-controls.tar" .github/scripts .github/harbor-nightly-benchmarks.txt
 
-      - name: Check out requested revision
-        if: ${{ inputs.revision != '' }}
+      - &revision
+        name: Check out requested revision
+        if: ${{ env.REPLAY_REVISION != '' }}
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.revision }}
+          ref: ${{ env.REPLAY_REVISION }}
           submodules: recursive
           persist-credentials: false
 
-      - name: Check nightly model availability
+      - &restore
+        name: Restore nightly control scripts
+        if: ${{ env.REPLAY_REVISION != '' }}
+        run: |
+          set -euo pipefail
+          tar -xf "$RUNNER_TEMP/nightly-controls.tar"
+
+      - name: Check Docker nightly model availability
+        if: ${{ env.BACKEND == 'docker' }}
         timeout-minutes: 3
-        env:
+        env: &model-env
           BASE_URL_RAW: ${{ vars.LLM_REVIEW_BASE_URL }}
           API_KEY: ${{ secrets.LLM_REVIEW_API_KEY }}
           MODEL: ${{ vars.HARBOR_NIGHTLY_MODEL || vars.LLM_REVIEW_MODEL }}
           INPUT_AGENT: ${{ inputs.agent }}
-        run: |
+        run: &model-preflight |
           set -euo pipefail
           python3 .github/scripts/harbor_nightly_preflight.py --agent "${INPUT_AGENT:-claude-code}"
 
       - name: Validate prerequisites
-        run: |
+        env:
+          AGENT_FLEET_REQUIRE_DOCKER: ${{ env.BACKEND == 'docker' && '1' || '0' }}
+          HARBOR_TASK_IMAGE_BUILD_TOOLS_SETUP: "0"
+        run: &setup-runner |
           set -euo pipefail
-          export AGENT_FLEET_REQUIRE_DOCKER=1
           source scripts/prerequisites.sh
           agent_fleet_bootstrap_setup_prerequisites
-          if ! docker buildx version; then
-            echo "::error::Docker Buildx is required; install docker-buildx on this runner" >&2
-            exit 1
+          if [[ "$AGENT_FLEET_REQUIRE_DOCKER" == 1 ]]; then
+            docker buildx version
+          fi
+          if [[ "${HARBOR_TASK_IMAGE_BUILD_TOOLS_SETUP:-0}" == 1 ]]; then
+            command -v skopeo >/dev/null
           fi
           runner_dir="$RUNNER_TEMP/harbor-self-hosted-nightly-runner"
           no_image_dir="$RUNNER_TEMP/harbor-self-hosted-nightly-no-image"
@@ -113,70 +148,132 @@ jobs:
             printf 'HARBOR_NIGHTLY_PYTHON=%s/bin/python\n' "$runner_dir"
           } >> "$GITHUB_ENV"
 
-      - name: Select benchmark and tasks
-        id: params
-        env:
+      - name: Select Docker benchmark and tasks
+        id: select
+        if: ${{ env.BACKEND == 'docker' }}
+        env: &selection-env
           INPUT_AGENT: ${{ inputs.agent }}
+          REQUESTED_WORKERS: ${{ inputs.workers || ((inputs.backend || 'runfield') == 'runfield' && vars.RUNFIELD_NIGHTLY_WORKERS) || '10' }}
           INPUT_BENCHMARK: ${{ inputs.benchmark }}
           INPUT_TASKS: ${{ inputs.tasks }}
+          INPUT_SAMPLE: ${{ inputs.sample }}
           SMITH_DATASET_PATH: ${{ vars.SMITH_DATASET_PATH }}
           RUN_ID: harbor-self-hosted-nightly-${{ github.run_id }}-${{ github.run_attempt }}
-        run: |
+        run: &select-benchmark |
           set -euo pipefail
-          mapfile -t benchmarks < <(
-            awk 'NF && $1 !~ /^#/' .github/harbor-nightly-benchmarks.txt
-          )
-          if printf '%s\n' "${benchmarks[@]}" | grep -Eiq 'terminal-?bench'; then
-            echo "::error::Terminal-Bench must remain excluded" >&2
+          workers="${REQUESTED_WORKERS:-10}"
+          if [[ ! "$workers" =~ ^[1-9][0-9]{0,2}$ ]] || (( workers > 64 )); then
+            echo "::error::workers must be between 1 and 64" >&2
             exit 1
           fi
-
-          smith_path="${SMITH_DATASET_PATH:-/workspace/harbor/datasets/swesmith}"
-          if [[ ! -d "$smith_path" ]]; then
-            benchmarks=("${benchmarks[@]/#smith/}")
-          fi
-          benchmark="${INPUT_BENCHMARK:-}"
-          if [[ -n "$benchmark" ]]; then
-            if ! printf '%s\n' "${benchmarks[@]}" | grep -Fxq -- "$benchmark"; then
-              echo "::error::Requested benchmark is unavailable in the nightly catalog" >&2
-              exit 1
-            fi
-          else
-            if [[ -n "${INPUT_TASKS:-}" ]]; then
-              echo "::error::Explicit tasks require an explicit benchmark" >&2
-              exit 1
-            fi
-            benchmark="$(printf '%s\n' "${benchmarks[@]}" | awk 'NF' | shuf -n 1)"
-          fi
-          mapfile -t selection < <("$HARBOR_NIGHTLY_PYTHON" \
-            "$HARBOR_NIGHTLY_SELECTOR" \
-            --repo-root "$GITHUB_WORKSPACE" \
-            --benchmark "$benchmark" \
-            --tasks "${INPUT_TASKS:-}")
-          if (( ${#selection[@]} != 2 )); then
-            echo "::error::task selector returned invalid output" >&2
-            exit 1
-          fi
-          task_count="${selection[0]}"
-          tasks="${selection[1]}"
-
           agent="${INPUT_AGENT:-claude-code}"
           case "$agent" in
             claude-code|opencode) ;;
-            *) echo "::error::unsupported agent: $agent" >&2; exit 1 ;;
+            *) echo "::error::unsupported agent" >&2; exit 1 ;;
           esac
-          dataset_path=""
-          [[ "$benchmark" != "smith" ]] || dataset_path="$smith_path"
+          benchmark="${INPUT_BENCHMARK:-}"
+          if [[ -n "${INPUT_TASKS:-}" && -z "$benchmark" ]]; then
+            echo "::error::Explicit tasks require an explicit benchmark" >&2
+            exit 1
+          fi
+          if [[ "$BACKEND" == runfield ]]; then
+            sample="${INPUT_SAMPLE:-10}"
+          else
+            sample="${INPUT_SAMPLE:-20}"
+          fi
+          catalog=(--list --backend "$BACKEND")
+          if [[ -n "$benchmark" ]]; then
+            catalog+=(--include-replay)
+          fi
+          available="$("$HARBOR_NIGHTLY_PYTHON" .github/scripts/runfield_nightly_catalog.py "${catalog[@]}")"
+          if [[ -n "${INPUT_TASKS:-}" ]]; then
+            sample=""
+          elif [[ ! "$sample" =~ ^([1-9]|1[0-9]|20)$ ]]; then
+            echo "::error::sample must be between 1 and 20" >&2
+            exit 1
+          fi
+          if [[ -z "$available" ]] || grep -Eiq 'terminal-?bench' <<< "$available"; then
+            echo "::error::Empty or invalid benchmark catalog" >&2
+            exit 1
+          fi
+          if [[ -z "$benchmark" ]]; then
+            benchmark="$(shuf -n 1 <<< "$available")"
+          elif [[ "$benchmark" == *$'\n'* ]] || ! grep -Fxq -- "$benchmark" <<< "$available"; then
+            echo "::error::Requested benchmark is unavailable for this backend" >&2
+            exit 1
+          fi
+
           {
-            printf 'benchmark=%s\n' "$benchmark"
-            printf 'tasks=%s\n' "$tasks"
-            printf 'task_count=%s\n' "$task_count"
-            printf 'agent=%s\n' "$agent"
-            printf 'dataset_path=%s\n' "$dataset_path"
-            printf 'run_id=%s\n' "$RUN_ID"
+            printf 'workers=%s\nagent=%s\n' "$workers" "$agent"
+            printf 'benchmark=%s\nrun_id=%s\n' "$benchmark" "$RUN_ID"
+          } >> "$GITHUB_OUTPUT"
+          if [[ "$BACKEND" == runfield ]]; then
+            # Publish the cleanup target in a completed step before any registry write.
+            revision="$(git rev-parse HEAD)"
+            {
+              printf 'sample=%s\n' "$sample"
+              printf 'project=%s\n' "$NIGHTLY_PROJECT"
+              printf 'selection_artifact=%s\n' "$SELECTION_ARTIFACT"
+              printf 'revision=%s\n' "$revision"
+            } >> "$GITHUB_OUTPUT"
+          else
+            args=(--repo-root "$GITHUB_WORKSPACE" --benchmark "$benchmark")
+            if [[ -n "${INPUT_TASKS:-}" ]]; then
+              args+=(--tasks="$INPUT_TASKS")
+            else
+              args+=(--sample="$sample")
+            fi
+            result="$("$HARBOR_NIGHTLY_PYTHON" .github/scripts/harbor_nightly_select.py "${args[@]}")"
+            mapfile -t selection <<< "$result"
+            [[ ${#selection[@]} == 2 ]]
+            {
+              printf 'task_count=%s\ntasks=%s\n' "${selection[0]}" "${selection[1]}"
+              if [[ "$benchmark" == smith ]]; then
+                printf 'dataset_path=%s\n' "${SMITH_DATASET_PATH:-/workspace/harbor/datasets/swesmith}"
+              fi
+            } >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Download selected task definitions
+        if: ${{ env.BACKEND == 'runfield' }}
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ needs.prepare.outputs.selection_artifact }}
+          path: ${{ runner.temp }}/nightly-input
+
+      - name: Load trial parameters
+        id: params
+        env:
+          BENCHMARK: ${{ needs.prepare.outputs.benchmark || steps.select.outputs.benchmark }}
+          TASKS: ${{ needs.prepare.outputs.tasks || steps.select.outputs.tasks }}
+          TASK_COUNT: ${{ needs.prepare.outputs.task_count || steps.select.outputs.task_count }}
+          AGENT: ${{ needs.prepare.outputs.agent || steps.select.outputs.agent }}
+          WORKERS: ${{ needs.prepare.outputs.workers || steps.select.outputs.workers }}
+          RUN_ID: ${{ needs.prepare.outputs.run_id || steps.select.outputs.run_id }}
+          DATASET_PATH: ${{ steps.select.outputs.dataset_path }}
+          PROJECT: ${{ needs.prepare.outputs.project }}
+        run: |
+          set -euo pipefail
+          selection_dir=""
+          if [[ "$BACKEND" == runfield ]]; then
+            selection_dir="$(mktemp -d "$RUNNER_TEMP/nightly-tasks.XXXXXX")"
+            tar -C "$selection_dir" -xf "$RUNNER_TEMP/nightly-input/selection.tar"
+            [[ -d "$selection_dir/dataset" && -s "$selection_dir/tasks.txt" ]]
+            [[ "$PROJECT" == "agent-fleet-nightly" ]]
+            [[ "$(<"$selection_dir/project")" == "$PROJECT" ]]
+            [[ "$(paste -sd, "$selection_dir/tasks.txt")" == "$TASKS" ]]
+            [[ "$(wc -l < "$selection_dir/tasks.txt")" == "$TASK_COUNT" ]]
+          fi
+          session_name="$(python3 .github/scripts/harbor_nightly_session.py "$RUN_ID")"
+          {
+            printf 'workers=%s\nagent=%s\n' "$WORKERS" "$AGENT"
+            printf 'selection_dir=%s\ndataset_path=%s\n' "$selection_dir" "$DATASET_PATH"
+            printf 'benchmark=%s\n' "$BENCHMARK"
+            printf 'tasks=%s\ntask_count=%s\n' "$TASKS" "$TASK_COUNT"
+            printf 'session_name=%s\nrun_id=%s\n' "$session_name" "$RUN_ID"
             printf 'output_path=%s/runs/%s\n' "$GITHUB_WORKSPACE" "$RUN_ID"
           } >> "$GITHUB_OUTPUT"
-          printf 'Selected %s tasks from %s: %s\n' "$task_count" "$benchmark" "$tasks"
+          printf 'Selected %s tasks from %s: %s\n' "$TASK_COUNT" "$BENCHMARK" "$TASKS"
 
       - name: Configure benchmark models
         timeout-minutes: 3
@@ -209,10 +306,16 @@ jobs:
           HARBOR_INCLUDE_TASKS: ${{ steps.params.outputs.tasks }}
           OUTPUT_PATH: ${{ steps.params.outputs.output_path }}
           RUN_ID: ${{ steps.params.outputs.run_id }}
-          ZELLIJ_SESSION_NAME: ${{ steps.params.outputs.run_id }}
-          TOTAL_WORKERS: "10"
-          HARBOR_N_CONCURRENT: "10"
-          HARBOR_ENVIRONMENT_TYPE: docker
+          ZELLIJ_SESSION_NAME: ${{ steps.params.outputs.session_name }}
+          TOTAL_WORKERS: ${{ steps.params.outputs.workers }}
+          HARBOR_N_CONCURRENT: ${{ steps.params.outputs.workers }}
+          HARBOR_ENVIRONMENT_TYPE: ${{ env.BACKEND }}
+          SELECTION_DIR: ${{ steps.params.outputs.selection_dir }}
+          RUNFIELD_USER: ${{ env.BACKEND == 'runfield' && (secrets.RUNFIELD_USER || vars.RUNFIELD_USER) || '' }}
+          RUNFIELD_PASSWORD: ${{ env.BACKEND == 'runfield' && secrets.RUNFIELD_PASSWORD || '' }}
+          RUNFIELD_TOOLKITS: ${{ vars.RUNFIELD_TOOLKITS }}
+          OPENCODE_VERSION: ${{ env.BACKEND == 'runfield' && (vars.RUNFIELD_OPENCODE_VERSION || '1.19.5') || '' }}
+          HARBOR_TASK_IMAGE_CACHE_ROOT: ${{ runner.temp }}/harbor-random-nightly-images
           HARBOR_N_ATTEMPTS: "1"
           HARBOR_LIMIT: ""
           HARBOR_MAX_RETRIES: "0"
@@ -233,16 +336,18 @@ jobs:
           # Keep Analyzer artifacts and detached Pi homes inside this run.
           export HARBOR_ANALYZER_OUTPUT_DIR="$OUTPUT_PATH/analyzer"
 
-          launch_args=(--taskset "$BENCHMARK" --agent "$AGENT" --workers "$TOTAL_WORKERS")
-          if [[ "$BENCHMARK" == "smith" ]]; then
-            launch_args+=(--task "$HARBOR_INCLUDE_TASKS")
-            export HARBOR_INCLUDE_TASKS=""
+          if [[ "${BACKEND:-docker}" == runfield ]]; then
+            command=(bash .github/scripts/runfield_nightly_launch.sh "$SELECTION_DIR")
+          else
+            command=(scripts/run_fleet.sh --taskset "$BENCHMARK" --agent "$AGENT" --workers "$TOTAL_WORKERS")
+            if [[ "$BENCHMARK" == "smith" ]]; then
+              command+=(--task "$HARBOR_INCLUDE_TASKS")
+              export HARBOR_INCLUDE_TASKS=""
+            fi
           fi
           status=0
           timeout --signal=TERM --kill-after=5m 450m \
-            script -e -q -c \
-              "$(printf '%q ' scripts/run_fleet.sh "${launch_args[@]}")" \
-              /dev/null || status=$?
+            script -e -q -c "$(printf '%q ' "${command[@]}")" /dev/null || status=$?
           if (( status == 124 || status == 137 )); then
             echo "::error::Harbor exceeded its 450-minute budget" >&2
             zellij kill-session "$ZELLIJ_SESSION_NAME" >/dev/null 2>&1 || true
@@ -254,7 +359,7 @@ jobs:
         id: cleanup
         if: ${{ always() && steps.params.outputs.run_id != '' }}
         env:
-          ZELLIJ_SESSION_NAME: ${{ steps.params.outputs.run_id }}
+          ZELLIJ_SESSION_NAME: ${{ steps.params.outputs.session_name }}
           RUN_ID: ${{ steps.params.outputs.run_id }}
           OUTPUT_PATH: ${{ steps.params.outputs.output_path }}
         run: |
@@ -289,6 +394,7 @@ jobs:
         id: health
         if: ${{ !cancelled() && steps.harbor.outcome != 'skipped' && steps.cleanup.outcome == 'success' }}
         env:
+          QUEUE_AGENT: ${{ env.BACKEND == 'runfield' && steps.params.outputs.agent || '' }}
           HARBOR_STATUS: ${{ steps.harbor.outputs.status }}
           HEALTH_SUMMARY: ${{ runner.temp }}/harbor-self-hosted-health-${{ github.run_id }}-${{ github.run_attempt }}.md
           BENCHMARK: ${{ steps.params.outputs.benchmark }}
@@ -296,8 +402,9 @@ jobs:
           OUTPUT_PATH: ${{ steps.params.outputs.output_path }}
         run: |
           set -euo pipefail
-          if [[ "$BENCHMARK" != "smith" ]]; then
+          if [[ -n "${QUEUE_AGENT:-}" || "$BENCHMARK" != "smith" ]]; then
             python3 .github/scripts/e2e_harbor_gate.py \
+              --queue-agent "${QUEUE_AGENT:-}" \
               --step-summary "$HEALTH_SUMMARY" \
               --output-path "$OUTPUT_PATH" \
               --harbor-status "${HARBOR_STATUS:-1}" \
@@ -350,6 +457,7 @@ jobs:
         env:
           API_KEY: ${{ secrets.LLM_REVIEW_API_KEY }}
           OPIK_API_KEY: ${{ secrets.OPIK_API_KEY }}
+          RUNFIELD_PASSWORD: ${{ env.BACKEND == 'runfield' && secrets.RUNFIELD_PASSWORD || '' }}
           OUTPUT_PATH: ${{ steps.params.outputs.output_path }}
         run: |
           set -euo pipefail
@@ -370,6 +478,7 @@ jobs:
         env:
           API_KEY: ${{ secrets.LLM_REVIEW_API_KEY }}
           OPIK_API_KEY: ${{ secrets.OPIK_API_KEY }}
+          RUNFIELD_PASSWORD: ${{ env.BACKEND == 'runfield' && secrets.RUNFIELD_PASSWORD || '' }}
           OUTPUT_PATH: ${{ steps.params.outputs.output_path }}
         run: |
           set -euo pipefail
@@ -410,7 +519,7 @@ jobs:
         run: |
           set -euo pipefail
           {
-            printf 'Workflow status: **%s**\n\n' "$JOB_STATUS"
+            printf 'Benchmark status: **%s**\n\n' "$JOB_STATUS"
             printf '[Run logs](%s)\n\n' "$RUN_URL"
             if [[ -n "$ARTIFACT_URL" ]]; then
               printf '[Download run artifacts](%s) (retained for 14 days)\n\n' "$ARTIFACT_URL"
@@ -443,3 +552,122 @@ jobs:
               printf '\n</details>\n'
             fi
           } >> "$GITHUB_STEP_SUMMARY"
+
+  prepare:
+    if: ${{ (inputs.backend || 'runfield') == 'runfield' }}
+    runs-on: [self-hosted, Linux, X64, bare-metal]
+    environment: self-hosted-env
+    timeout-minutes: 240
+    env:
+      REPLAY_REVISION: ${{ inputs.revision }}
+      NIGHTLY_PROJECT: agent-fleet-nightly
+      SELECTION_ARTIFACT: nightly-selection-${{ github.run_id }}-${{ github.run_attempt }}
+    outputs:
+      benchmark: ${{ steps.select.outputs.benchmark }}
+      tasks: ${{ steps.build.outputs.tasks }}
+      task_count: ${{ steps.build.outputs.task_count }}
+      agent: ${{ steps.select.outputs.agent }}
+      workers: ${{ steps.select.outputs.workers }}
+      run_id: ${{ steps.select.outputs.run_id }}
+      revision: ${{ steps.select.outputs.revision }}
+      project: ${{ steps.select.outputs.project }}
+      selection_artifact: ${{ steps.select.outputs.selection_artifact }}
+    steps:
+      - *repair-stale
+      - *checkout
+      - *preserve
+      - *revision
+      - *restore
+
+      - name: Check nightly model availability
+        timeout-minutes: 3
+        env: *model-env
+        run: *model-preflight
+
+      - name: Prepare image builder and Harbor runner
+        env:
+          AGENT_FLEET_REQUIRE_DOCKER: "1"
+          HARBOR_TASK_IMAGE_BUILD_TOOLS_SETUP: "1"
+        run: *setup-runner
+
+      - name: Select benchmark and tasks
+        id: select
+        env: *selection-env
+        run: *select-benchmark
+
+      - name: Build and push sampled images
+        id: build
+        env:
+          RUNFIELD_USER: ${{ secrets.RUNFIELD_USER || vars.RUNFIELD_USER }}
+          RUNFIELD_PASSWORD: ${{ secrets.RUNFIELD_PASSWORD }}
+          SMITH_DATASET_PATH: ${{ vars.SMITH_DATASET_PATH }}
+          BUILDKIT_IMAGE: ${{ vars.HARBOR_TASK_IMAGE_BUILDKIT_IMAGE }}
+          DOCKERHUB_MIRROR: ${{ vars.HARBOR_TASK_IMAGE_DOCKERHUB_MIRROR_PREFIX }}
+          BENCHMARK: ${{ steps.select.outputs.benchmark }}
+          INPUT_TASKS: ${{ inputs.tasks }}
+          SAMPLE: ${{ steps.select.outputs.sample }}
+        run: |
+          set -euo pipefail
+          [[ "$NIGHTLY_PROJECT" == "agent-fleet-nightly" ]]
+          selection="$(mktemp -d "$RUNNER_TEMP/nightly-tasks.XXXXXX")"
+          args=(--benchmark "$BENCHMARK" --project "$NIGHTLY_PROJECT" --export-dir "$selection"
+                --endpoint http://10.254.73.22:8080 --allow-insecure-http
+                --cache-root "$RUNNER_TEMP/harbor-nightly-build-cache")
+          [[ -z "$BUILDKIT_IMAGE" ]] || args+=(--buildkit-image="$BUILDKIT_IMAGE")
+          if [[ -n "$DOCKERHUB_MIRROR" ]]; then
+            export HARBOR_TASK_IMAGE_DOCKERHUB_MIRROR_PREFIX="$DOCKERHUB_MIRROR"
+          fi
+          if [[ -n "$INPUT_TASKS" ]]; then
+            args+=(--tasks="$INPUT_TASKS")
+          else
+            args+=(--random --sample="$SAMPLE")
+          fi
+          "$HARBOR_NIGHTLY_PYTHON" .github/scripts/runfield_sync_nightly_images.py "${args[@]}"
+          # Preserve dotfiles, symlinks and executable modes across the artifact ZIP.
+          tar -C "$selection" -cf "$RUNNER_TEMP/selection.tar" dataset tasks.txt project
+          {
+            printf 'tasks=%s\n' "$(paste -sd, "$selection/tasks.txt")"
+            printf 'task_count=%s\n' "$(wc -l < "$selection/tasks.txt")"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Upload selected task definitions
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: ${{ env.SELECTION_ARTIFACT }}
+          path: ${{ runner.temp }}/selection.tar
+          retention-days: 1
+          if-no-files-found: error
+
+  cleanup-images:
+    needs: [prepare, benchmark]
+    if: ${{ always() && (inputs.backend || 'runfield') == 'runfield' && needs.prepare.outputs.project != '' }}
+    runs-on: [self-hosted, Linux, X64, container]
+    environment: self-hosted-env
+    timeout-minutes: 15
+    steps:
+      - name: Check out registry helper
+        id: checkout
+        if: always()
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          path: nightly-cleanup
+          sparse-checkout: .github/scripts/runfield_registry_project.py
+          sparse-checkout-cone-mode: false
+
+      - name: Delete nightly image artifacts
+        if: ${{ always() && steps.checkout.outcome == 'success' }}
+        working-directory: nightly-cleanup
+        env:
+          PROJECT: ${{ needs.prepare.outputs.project }}
+          RUNFIELD_USER: ${{ secrets.RUNFIELD_USER || vars.RUNFIELD_USER }}
+          RUNFIELD_PASSWORD: ${{ secrets.RUNFIELD_PASSWORD }}
+        run: |
+          set -euo pipefail
+          python3 .github/scripts/runfield_registry_project.py \
+            --delete-artifacts \
+            --endpoint http://10.254.73.22:8080 \
+            --project "$PROJECT" \
+            --require-project agent-fleet-nightly \
+            --allow-insecure-http

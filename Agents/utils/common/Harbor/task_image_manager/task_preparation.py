@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import argparse
 import copy
+import os
 from functools import cache
 from pathlib import Path
 
 if __package__ and __package__.startswith("Agents."):
-    from ..compose_bundle import resolve_bundle_spec
+    from ..compose_bundle import resolve_bundle_spec, resolve_runfield_bundle
 else:
-    from compose_bundle import resolve_bundle_spec
+    from compose_bundle import resolve_bundle_spec, resolve_runfield_bundle
 
 
 from .build_engine import (
@@ -31,8 +32,9 @@ from .registry import (
     RegistryClient,
     RegistryTarget,
     SkopeoPublisher,
-    check_task_repository,
+    is_runfield_registry,
     registry_credentials,
+    task_repository,
     validate_registry_host,
 )
 from .service_images import prepare_service_image
@@ -92,10 +94,7 @@ def _prepare_task_images(args: argparse.Namespace) -> PreparedBundle:
         registry=args.registry,
         project=args.project,
         task_repository=args.task_repository
-        or check_task_repository(
-            task_dir.name,
-            maximum_length=255 - len(args.project) - 1,
-        ),
+        or task_repository(task_dir.name, args.project),
     )
     reuse_local_upload = bool(getattr(args, "reuse_local_upload_cache", False))
     uploaded_cache = UploadedBundleCache(
@@ -109,10 +108,12 @@ def _prepare_task_images(args: argparse.Namespace) -> PreparedBundle:
 
     @cache
     def load_bundle():
+        if is_runfield_registry():
+            return resolve_runfield_bundle(task_dir)
         return resolve_bundle_spec(task_dir)
 
     cached = uploaded_cache.try_restore(
-        enabled=reuse_local_upload,
+        enabled=reuse_local_upload and not is_runfield_registry(),
         force=args.force,
         dry_run=args.dry_run,
         skip_hash_verification=bool(getattr(args, "skip_hash_verification", False)),
@@ -124,7 +125,8 @@ def _prepare_task_images(args: argparse.Namespace) -> PreparedBundle:
     bundle = load_bundle()
     require_prebuilt = bool(getattr(args, "require_prebuilt", False))
     build_network = getattr(args, "build_network", "default")
-    if require_prebuilt:
+    needs_build = not require_prebuilt and any(s.build for s in bundle.services.values())
+    if not needs_build:
         args.package_build_args = {}
         args.rustup_init_url = ""
         args.pytorch_index_url = ""
@@ -151,7 +153,9 @@ def _prepare_task_images(args: argparse.Namespace) -> PreparedBundle:
     if not args.dry_run:
         username, password = (
             registry_credentials(args.docker_config, args.registry)
-            if reuse_local_upload or args.force
+            if reuse_local_upload or args.force or (
+                is_runfield_registry() and os.environ.get("YICLOUD_HARBOR_USERNAME")
+            )
             else ("", "")
         )
         publisher = SkopeoPublisher(
@@ -161,7 +165,7 @@ def _prepare_task_images(args: argparse.Namespace) -> PreparedBundle:
             tls_verify=args.registry_tls_verify,
         )
         registry = RegistryClient(target, publisher)
-        if not require_prebuilt:
+        if needs_build:
             direct_hosts = package_source_hosts(
                 args.package_build_args,
                 args.github_mirror_url,
@@ -203,7 +207,7 @@ def _prepare_task_images(args: argparse.Namespace) -> PreparedBundle:
     )
     bundle_identity = str(manifest["bundle_identity"])
 
-    if reuse_local_upload and not args.dry_run:
+    if reuse_local_upload and not is_runfield_registry() and not args.dry_run:
         uploaded_cache.store(manifest)
     manifest_path: Path | None = None
     if configured_output is not None:

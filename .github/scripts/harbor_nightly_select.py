@@ -68,31 +68,36 @@ async def _registry_task_names(
         raise RuntimeError(f"unable to read Harbor metadata for {benchmark}") from exc
 
 
-async def registry_gpu_task_refs(dataset_version_id: str) -> set[str]:
-    """Read GPU counts for the same immutable task versions as the dataset."""
+async def registry_gpu_task_refs(dataset_version_id: str, *, exclude_compose: bool = False) -> set[str]:
+    """Exclude GPU tasks and optionally Compose tasks from one immutable revision."""
     from harbor.auth.client import create_authenticated_client
 
     if not dataset_version_id:
         raise RuntimeError("Harbor metadata has no dataset version ID")
     client = await create_authenticated_client()
-    gpu_refs = set()
+    excluded = set()
     start = 0
     while True:
-        response = await (
+        files = ",compose:task_version_file(path)" if exclude_compose else ""
+        query = (
             client.table("dataset_version_task")
-            .select("task_version:task_version_id(content_hash,gpus:environment_config->gpus)")
+            .select(f"task_version:task_version_id(content_hash,gpus:environment_config->gpus{files})")
             .eq("dataset_version_id", dataset_version_id)
             .order("task_version_id")
             .range(start, start + REGISTRY_PAGE_SIZE - 1)
-            .execute()
         )
+        if exclude_compose:
+            query = query.in_("task_version.compose.path", [
+                "environment/docker-compose.yaml", "environment/docker-compose.yml",
+            ])
+        response = await query.execute()
         rows = response.data
         for row in rows:
             version = row["task_version"]
-            if (version["gpus"] or 0) > 0:
-                gpu_refs.add(f"sha256:{version['content_hash']}")
+            if (version["gpus"] or 0) > 0 or (exclude_compose and version["compose"]):
+                excluded.add(f"sha256:{version['content_hash']}")
         if len(rows) < REGISTRY_PAGE_SIZE:
-            return gpu_refs
+            return excluded
         start += REGISTRY_PAGE_SIZE
 
 
@@ -108,13 +113,15 @@ def task_names(repo_root: Path, benchmark: str) -> list[str]:
 
 
 def select_tasks(
-    repo_root: Path, benchmark: str, rng: Any | None = None
+    repo_root: Path, benchmark: str, rng: Any | None = None, *, sample: int = SAMPLE_SIZE
 ) -> list[str]:
+    if not 1 <= sample <= SAMPLE_SIZE:
+        raise ValueError(f"sample must be between 1 and {SAMPLE_SIZE}")
     available = task_names(repo_root, benchmark)
     if not available:
         raise RuntimeError(f"{benchmark} has no selectable tasks after GPU filtering")
     randomizer = rng or random.SystemRandom()
-    return randomizer.sample(available, min(SAMPLE_SIZE, len(available)))
+    return randomizer.sample(available, min(sample, len(available)))
 
 
 def requested_tasks(repo_root: Path, benchmark: str, tasks: str) -> list[str]:
@@ -135,11 +142,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--repo-root", type=Path, required=True)
     parser.add_argument("--benchmark", required=True)
     parser.add_argument("--tasks", default="")
+    parser.add_argument("--sample", type=int, default=SAMPLE_SIZE)
     args = parser.parse_args(argv)
     try:
         selected = (
             requested_tasks(args.repo_root, args.benchmark, args.tasks)
-            if args.tasks else select_tasks(args.repo_root, args.benchmark)
+            if args.tasks else select_tasks(args.repo_root, args.benchmark, sample=args.sample)
         )
     except (OSError, RuntimeError, ValueError) as exc:
         print(f"[ERROR] {exc}", file=sys.stderr)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import os
 import re
@@ -14,7 +15,7 @@ import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode
 from urllib.request import HTTPSHandler, ProxyHandler, Request, build_opener
 
@@ -102,6 +103,26 @@ def check_task_repository(task_identity: str, *, maximum_length: int = 255) -> s
     return task_identity
 
 
+def is_runfield_registry() -> bool:
+    return os.environ.get("HARBOR_TASK_IMAGE_REGISTRY_TYPE", "").strip().lower() == "runfield"
+
+
+def task_repository(name: str, project: str, *, runfield: bool | None = None) -> str:
+    limit = 255 - len(project) - 1
+    try:
+        return check_task_repository(name, maximum_length=limit)
+    except ValueError:
+        if runfield is None:
+            runfield = is_runfield_registry()
+        if not runfield:
+            raise
+        # Some Hub identifiers (notably SWE-rebench) preserve owner case.
+        # Lowercasing alone would merge distinct tasks.
+        slug = re.sub("[^a-z0-9]+", "-", name.lower())[:limit - 22].strip("-")
+        suffix = hashlib.sha256(name.encode()).hexdigest()[:20]
+        return check_task_repository(f"{slug or 'task'}-{suffix}", maximum_length=limit)
+
+
 def docker_credentials(config_path: Path, registry: str) -> tuple[str, str]:
     config = json.loads(config_path.read_text(encoding="utf-8"))
     auths = config.get("auths") or {}
@@ -174,7 +195,7 @@ class SkopeoPublisher:
                 text=True,
                 stdin=subprocess.DEVNULL if input_text is None else None,
                 capture_output=True,
-                env=self._environment(),
+                env=self._environment() if "--src-no-creds" not in command and "--no-creds" not in command else None,
                 check=False,
                 timeout=SKOPEO_COMMAND_TIMEOUT_SECONDS,
             )
@@ -270,6 +291,17 @@ class SkopeoPublisher:
             ) from exc
         return normalize_oci_image_config(payload)
 
+    def pin_external(self, ref: str) -> tuple[str, str]:
+        """Pin the upstream manifest so a changing tag cannot race the copy."""
+        digest = self._run([
+            "skopeo", "inspect", "--no-tags", "--no-creds", "--format", "{{.Digest}}",
+            self._image_url(ref),
+        ]).strip()
+        if not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
+            raise ValueError(f"invalid upstream digest for {ref}")
+        repository = re.sub(r":[^/]+$", "", ref.partition("@")[0])
+        return f"{repository}@{digest}", digest
+
     def copy(
         self, source: str, destination: str, *, source_is_archive: bool = False
     ) -> dict[str, str]:
@@ -279,18 +311,18 @@ class SkopeoPublisher:
             "copy",
             "--format",
             "v2s2",
-            "--src-authfile",
-            self._authfile,
             "--dest-authfile",
             self._authfile,
         ]
         command.append(
             "--dest-tls-verify=true" if self.tls_verify else "--dest-tls-verify=false"
         )
-        if not source_is_archive:
-            command.append(
-                "--src-tls-verify=true" if self.tls_verify else "--src-tls-verify=false"
-            )
+        if not source_is_archive and is_runfield_registry():
+            # Do not forward the destination auth file or insecure HTTP setting.
+            command.append("--src-no-creds")
+        elif not source_is_archive:
+            command.extend(["--src-authfile", self._authfile])
+            command.append("--src-tls-verify=true" if self.tls_verify else "--src-tls-verify=false")
         source_ref = (
             f"oci-archive:{source}" if source_is_archive else self._image_url(source)
         )
@@ -309,11 +341,20 @@ class SkopeoPublisher:
                 source_ref,
                 self._image_url(destination),
             ]
+            catalog = RegistryClient(self.target, self) if is_runfield_registry() else None
+            tag = destination.rsplit(":", 1)[1]
+            before = catalog.runfield_bindings() if catalog else []
             for attempt in range(1, SKOPEO_COPY_ATTEMPTS + 1):
                 try:
                     self._run(copy_command)
                     break
                 except RuntimeError as exc:
+                    # The gateway can drop the manifest PUT after 120 seconds
+                    # while the registry continues converting the image.
+                    if catalog and re.search(
+                        r"\b50[234]\b|timed? ?out|deadline exceeded", str(exc), re.IGNORECASE
+                    ) and not re.search(r"reading (source|manifest)|copying blob", str(exc), re.IGNORECASE):
+                        return catalog.wait_for_conversion(tag, before)
                     if attempt == SKOPEO_COPY_ATTEMPTS:
                         raise
                     log(
@@ -325,6 +366,8 @@ class SkopeoPublisher:
             copied_digest = digest_path.read_text(encoding="utf-8").strip()
         finally:
             digest_path.unlink(missing_ok=True)
+        if catalog:
+            catalog.wait_for_conversion(tag, before, expected=copied_digest)
         inspected = self.inspect(destination)
         if inspected is None:
             raise RuntimeError(
@@ -405,8 +448,10 @@ class RegistryClient:
                 return artifacts
             page += 1
 
-    def _list_runfield_artifacts(self, opener) -> list[dict[str, object]]:
-        """Translate Runfield's project catalog into the existing artifact shape."""
+    def runfield_bindings(self, opener=None, *, ready_only=False):
+        """Fetch exact-repository rows, including pending conversions when polling."""
+        if opener is None:
+            opener = build_opener(ProxyHandler({}))
         scheme = "https" if self.publisher.tls_verify else "http"
         url = f"{scheme}://{self.target.registry}/api/artifacts"
         artifacts: list[dict[str, object]] = []
@@ -415,30 +460,84 @@ class RegistryClient:
             query = urlencode({
                 "project": self.target.project,
                 "q": self.target.task_repository,
-                "state": "ready",
+                **({"state": "ready"} if ready_only else {}),
                 "kind": "image",
                 "offset": offset,
             })
-            with opener.open(self._catalog_request(f"{url}?{query}"), timeout=30) as response:
+            request = self._catalog_request(f"{url}?{query}")
+            with opener.open(request, timeout=30) as response:
                 payload = json.load(response)
-            for item in payload["items"]:
-                if item.get("repository") != self.target.repository or item.get("state") != "ready":
-                    continue
-                pushed = datetime.fromtimestamp(item["updated"], tz=timezone.utc).isoformat()
-                artifacts.append(
-                    {
-                        "digest": item["digest"],
-                        "manifest_media_type": DOCKER_MANIFEST,
-                        "push_time": pushed,
-                        "tags": [{"name": tag, "push_time": pushed} for tag in item.get("tags") or []],
-                    }
+            if not isinstance(payload, dict) or not isinstance(payload.get("items"), list):
+                raise TypeError(
+                    "Runfield artifact listing must return an items list"
                 )
+            for item in payload["items"]:
+                if not isinstance(item, dict):
+                    raise TypeError(
+                        "Runfield artifact listing contains an invalid item"
+                    )
+                if item.get("repository") == self.target.repository and (
+                    not ready_only or item.get("state") == "ready"
+                ):
+                    artifacts.append(item)
             next_offset = payload.get("next_offset") or 0
-            if not next_offset:
+            if type(next_offset) is not int or next_offset < 0:
+                raise ValueError(
+                    "Runfield artifact listing returned an invalid next_offset"
+                )
+            if next_offset == 0:
                 return artifacts
             if next_offset <= offset:
-                raise ValueError(f"Runfield artifact listing did not advance next_offset: {next_offset}")
+                raise ValueError(
+                    f"Runfield artifact listing did not advance next_offset: {next_offset}"
+                )
             offset = next_offset
+
+    def wait_for_conversion(self, tag, before, *, expected=None, timeout=1800):
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                rows = self.runfield_bindings()
+            except HTTPError as exc:
+                if exc.code not in {502, 503, 504}:
+                    raise
+                rows = []
+            except (URLError, TimeoutError):
+                rows = []
+            for row in rows:
+                digest = row.get("digest")
+                if expected and digest != expected:
+                    continue
+                # Runfield attaches tags only to ready bindings. Pending and
+                # failed rows may have no tags. Never accept an unchanged old
+                # tag after an ambiguous forced push.
+                if not expected and row in before:
+                    continue
+                tags = row.get("tags") or []
+                if row.get("state") == "failed" and (not tags or tag in tags):
+                    raise RuntimeError(f"Runfield conversion failed for {self.target.repository}:{tag} ({digest})")
+                if row.get("state") == "ready" and tag in tags:
+                    if not isinstance(digest, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
+                        raise ValueError("Runfield returned an invalid digest")
+                    return {"artifact_digest": digest, "media_type": DOCKER_MANIFEST}
+            if time.monotonic() >= deadline:
+                raise RuntimeError(f"Runfield conversion timed out for {self.target.repository}:{tag}")
+            time.sleep(5)
+
+    def _list_runfield_artifacts(self, opener) -> list[dict[str, object]]:
+        """Translate Runfield's project catalog into the existing artifact shape."""
+        artifacts = []
+        for item in self.runfield_bindings(opener, ready_only=True):
+            pushed = datetime.fromtimestamp(item["updated"], tz=timezone.utc).isoformat()
+            artifacts.append(
+                {
+                    "digest": item["digest"],
+                    "manifest_media_type": DOCKER_MANIFEST,
+                    "push_time": pushed,
+                    "tags": [{"name": tag, "push_time": pushed} for tag in item.get("tags") or []],
+                }
+            )
+        return artifacts
 
     def latest_image(
         self,
@@ -477,6 +576,8 @@ class RegistryClient:
                 timestamp = datetime.fromisoformat(pushed.replace("Z", "+00:00"))
                 if timestamp.tzinfo is None:
                     timestamp = timestamp.replace(tzinfo=timezone.utc)
+                if self.registry_type == "runfield":
+                    return name == preferred_tag, timestamp, name, artifact["digest"]
                 return timestamp, name == preferred_tag, name, artifact["digest"]
 
             selected = max(candidates, key=order)
@@ -497,6 +598,14 @@ class RegistryClient:
         }
 
     def manifest(self, tag: str) -> dict[str, str] | None:
+        if self.registry_type == "runfield":
+            for artifact in self.list_artifacts():
+                if any(entry["name"] == tag for entry in artifact["tags"]):
+                    digest = artifact["digest"]
+                    if not isinstance(digest, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
+                        raise ValueError("Runfield returned an invalid digest")
+                    return {"artifact_digest": digest, "media_type": DOCKER_MANIFEST}
+            return None
         return self.publisher.inspect(
             f"{self.target.registry}/{self.target.repository}:{tag}"
         )

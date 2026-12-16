@@ -1,16 +1,19 @@
 # Self-hosted Harbor nightly operations
 
-`harbor-self-hosted-nightly.yml` samples up to 20 tasks from one benchmark every
-four hours. `harbor-e2e-validation.yml` runs all Terminal-Bench 2.1 tasks on its
-schedule; a manual dispatch defaults to its four-task canary set.
+The [random nightly](harbor-runfield-nightly.md) samples 10 tasks from one
+benchmark on Runfield every four hours. Manual runs can select Docker
+(20 tasks by default) or set a sample size of 1–20 on either backend.
+`harbor-e2e-validation.yml` runs all Terminal-Bench 2.1 tasks on Docker on its
+schedule. Manual dispatch defaults to the four-task Docker canary and offers
+Runfield with prebuilt images from the separate `terminal-bench21` project.
 
 The random nightly excludes registry tasks whose published `environment.gpus`
 is greater than zero before sampling. CPU tasks from mixed benchmarks remain
-eligible; when fewer than 20 remain, the nightly runs all eligible tasks and
-checks completion against that count. A benchmark with no eligible tasks fails
-selection. Explicit replays reject GPU tasks before Harbor starts. The filter
-reads the resolved dataset version's metadata without downloading task archives
-or images.
+eligible. If the eligible pool is smaller than the requested sample, the
+nightly runs the whole pool and checks completion against that count.
+Selection fails if no tasks qualify. Explicit replays reject GPU tasks before
+Harbor starts. The filter reads the resolved dataset version's metadata
+without downloading task archives or images.
 
 Both workflows enable the Pi-backed Harbor Analyzer with
 `HARBOR_ANALYZER_ENABLED=1` for scheduled and manual runs. It uses the existing

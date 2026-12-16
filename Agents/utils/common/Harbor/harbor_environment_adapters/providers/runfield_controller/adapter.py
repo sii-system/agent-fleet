@@ -155,6 +155,7 @@ class RunfieldSandboxEnvironment(
             controller_endpoint,
             allow_insecure_http=allow_insecure,
             request_timeout_sec=request_timeout,
+            request_attempts=self._request_attempts,
             transfer_timeout_sec=self._transfer_timeout_sec,
             proxy_socket=proxy_socket,
         )
@@ -176,9 +177,8 @@ class RunfieldSandboxEnvironment(
             gpus=False,
             tpus=False,
             disable_internet=True,
-            # Temporary compatibility: Harbor may request an allowlist for an
-            # agent phase while the Sandbox remains on its public bridge. The
-            # transition emits a warning in _apply_network_policy.
+            # Phase allowlists cannot change the network chosen at creation.
+            # The transition emits a warning in _apply_network_policy.
             # TODO(network-policy): implement Node-enforced egress rules in a
             # dedicated follow-up PR, then remove this compatibility path.
             network_allowlist=True,
@@ -225,6 +225,8 @@ class RunfieldSandboxEnvironment(
             data = json.loads(path.read_text(encoding="utf-8"))
             version = data["schema_version"]
             main = data["main_service"] if version == 1 else data["main"]
+            if data.get("definition_kind") == "separate-verifier" and self.environment_dir.name == "tests":
+                main = "verifier"
             image = data["services"][main]["image"]
             return str(
                 image["sandbox_ref"] if version == 1 else image["digest_ref"]
@@ -234,6 +236,10 @@ class RunfieldSandboxEnvironment(
 
     @property
     def _image_ref(self) -> str:
+        # Harbor reuses the main --ek image_ref when creating the verifier,
+        # but supplies tests/ instead of environment/ as its build context.
+        if self._bundle_manifest_path and self.environment_dir.name == "tests":
+            return self._bundle_image_ref()
         return (
             self._image_ref_override
             or self._bundle_image_ref()
@@ -277,6 +283,13 @@ class RunfieldSandboxEnvironment(
 
         mode = getattr(network_policy.network_mode, "value", network_policy.network_mode)
         if mode == "allowlist":
+            if self._network_mode == "none":
+                self.logger.warning(
+                    "Runfield cannot apply a phase allowlist to an offline Sandbox. "
+                    "The task's baseline network mode remains none, so external "
+                    "hosts including the model gateway are unreachable."
+                )
+                return
             self.logger.warning(
                 "Runfield does not enforce Harbor network allowlists yet; "
                 "continuing with the Sandbox public bridge. Enforcement is "
