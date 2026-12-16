@@ -610,10 +610,15 @@ class RolloutRequestContextTest(unittest.TestCase):
 
         alias = root_path / "dataset-link"
         alias.symlink_to(dataset_root, target_is_directory=True)
-        self.assertEqual(MODULE._dataset_root("seta", str(alias)), dataset_root.resolve())
-        self.assertEqual(MODULE._dataset_root("seta", str(dataset_root)), dataset_root.resolve())
-        with self.assertRaisesRegex(ValueError, "dataset_root must match a configured dataset root"):
-            MODULE._dataset_root("seta", str(root_path / "other"))
+        other = root_path / "other"
+        other.mkdir()
+        with mock.patch.dict(os.environ, {"RL_DATASET_ROOTS": f"other={other}"}):
+            for path in (alias, other, other / ".." / "dataset"):
+                with self.subTest(path=path), self.assertRaisesRegex(ValueError, "dataset_root must match"):
+                    MODULE._dataset_root("seta", str(path))
+        with mock.patch.object(MODULE, "DEFAULT_DATASET_ROOT", alias):
+            for path in (str(alias), str(dataset_root.resolve()) + "/"):
+                self.assertEqual(MODULE._dataset_root("seta", path), dataset_root.resolve())
 
     def test_model_credentials_are_rejected_before_queueing(self) -> None:
         with self.assertRaisesRegex(ValueError, "host environment"):
@@ -699,6 +704,7 @@ class RolloutRequestContextTest(unittest.TestCase):
 
         payload = self._read_default_payload(job_queue_root)
         self.assertNotIn("api_key", payload)
+        self.assertNotIn("api_key_mode", payload)
         self.assertEqual(payload["api_base"], "https://example.test/v1")
 
     def test_only_top_level_opik_project_name_overrides_submission(self) -> None:

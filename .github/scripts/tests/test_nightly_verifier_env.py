@@ -11,6 +11,7 @@ from pathlib import Path
 from unittest import mock
 
 import yaml
+from workflow_helpers import step_script
 
 ROOT = Path(__file__).resolve().parents[3]
 HARBOR_ENV = ROOT / "Agents/utils/common/Harbor/env.sh"
@@ -23,6 +24,9 @@ SPEC.loader.exec_module(preflight)
 
 class NightlyVerifierEnvTest(unittest.TestCase):
     def test_run_settings_reach_native_verifier_and_simulator_manifests(self):
+        launch = step_script(
+            ROOT / ".github/workflows/harbor-self-hosted-nightly.yml", "Run Harbor benchmark"
+        )
         for benchmark, template, expected_models in (
             ("scale-ai/swe-atlas-qna", {
                 "EVAL_API_KEY": "${OPENAI_API_KEY}",
@@ -45,6 +49,11 @@ class NightlyVerifierEnvTest(unittest.TestCase):
                     "BASE_URL_RAW": "https://run.invalid/v1/chat/completions",
                     "GITHUB_ENV": str(target),
                 }
+                if benchmark == "sierra-research/tau3-bench":
+                    run_env.update(
+                        VERIFIER_BASE_URL_RAW="https://judge.invalid/v1",
+                        VERIFIER_API_KEY="fake-judge-key",
+                    )
                 with (
                     mock.patch.dict(os.environ, run_env, clear=True),
                     mock.patch.object(preflight, "probe"),
@@ -52,14 +61,17 @@ class NightlyVerifierEnvTest(unittest.TestCase):
                 ):
                     self.assertEqual(preflight.main(["--benchmark", benchmark]), 0)
                 exported = dict(line.split("=", 1) for line in target.read_text().splitlines())
+                self.assertNotIn("OPENAI_API_KEY", exported)
                 script = """
+timeout() {
 source "$HARBOR_TEST_ENV"
 "$HARBOR_TEST_PYTHON" - <<'PY'
 import json, os
 from harbor.utils.env import resolve_env_vars
 print(json.dumps(resolve_env_vars(json.loads(os.environ['HARBOR_TEST_MANIFEST']))))
 PY
-"""
+}
+""" + launch
                 result = subprocess.run(
                     ["bash", "-c", script], cwd=ROOT, text=True, capture_output=True,
                     check=False, env={
@@ -70,9 +82,10 @@ PY
                         "AGENT_FLEET_CONFIG_LOADED_ROOT": str(ROOT),
                         "AGENT_FLEET_PATHS_FILE": f"{tmp}/missing.env",
                         "AGENT_FLEET_RUNTIME_DIR": f"{tmp}/runtime",
-                        "BASE_URL": "https://run.invalid/v1", "AGENT": "claude-code",
-                        "MODEL": "run-model", "API_KEY": "fake-run-key", "OPIK_URL": "",
-                        **exported,
+                        "AGENT": "claude-code", "OPIK_URL": "", "BENCHMARK": benchmark,
+                        "TOTAL_WORKERS": "1", "OUTPUT_PATH": f"{tmp}/run",
+                        "GITHUB_OUTPUT": f"{tmp}/output",
+                        **run_env, **exported,
                     },
                 )
                 self.assertEqual(result.returncode, 0, result.stderr)
@@ -84,8 +97,8 @@ PY
                     self.assertEqual(resolved["EVAL_API_KEY"], "fake-run-key")
                     self.assertEqual(resolved["EVAL_BASE_URL"], "https://run.invalid/v1")
                 else:
-                    self.assertEqual(resolved["OPENAI_API_KEY"], "fake-run-key")
-                    self.assertEqual(resolved["OPENAI_BASE_URL"], "https://run.invalid/v1")
+                    self.assertEqual(resolved["OPENAI_API_KEY"], "fake-judge-key")
+                    self.assertEqual(resolved["OPENAI_BASE_URL"], "https://judge.invalid/v1")
                     self.assertEqual(json.loads(resolved["TAU2_USER_LLM_ARGS_JSON"]), {})
 
     def test_both_nightlies_resolve_swe_atlas_verifier_credentials(self):

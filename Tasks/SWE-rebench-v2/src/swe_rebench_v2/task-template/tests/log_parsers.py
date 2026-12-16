@@ -485,7 +485,7 @@ def parse_log_ruby_v1(log: str) -> dict[str, str]:
         r"^\s*(test[^A-Z\n]+?)\s+(PASS|PASS(?:ED)?|FAIL|FAILURE|ERROR|SKIP|SKIPPED)\b(?:\s*\([0-9.]+s\))?$"
     )
     # Regex for suite header: single word (letters, digits, underscore) starting with uppercase, no spaces
-    suite_re = re.compile(r"^[A-Z][A-Za-z0-9_]*(?:[A-Z][A-Za-z0-9_]*)*$")
+    suite_re = re.compile(r"^[A-Z][A-Za-z0-9_]*$")
 
     severity_rank = {"PASSED": 0, "SKIPPED": 0, "FAILED": 1, "ERROR": 2}
 

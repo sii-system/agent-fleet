@@ -1,4 +1,3 @@
-import base64
 import csv
 import hashlib
 import io
@@ -24,13 +23,6 @@ from web_search_adapter.grader import (
     grade_browsecomp,
     grade_deepsearchqa,
 )
-
-
-def encrypt(value: str, password: str) -> str:
-    raw = value.encode()
-    digest = hashlib.sha256(password.encode()).digest()
-    key = (digest * (len(raw) // len(digest) + 1))[: len(raw)]
-    return base64.b64encode(bytes(a ^ b for a, b in zip(raw, key))).decode()
 
 
 class AdapterTest(unittest.TestCase):
@@ -97,8 +89,8 @@ class AdapterTest(unittest.TestCase):
                 writer.writeheader()
                 writer.writerow(
                     {
-                        "problem": encrypt('Who said "hello"?', "x"),
-                        "answer": encrypt("Gold marker 42", "x"),
+                        "problem": "ehl5YsRH2SAhQBTMl8Bd1/c=",
+                        "answer": "ah56JpdL0TZqBw6Jz54=",
                         "canary": "x",
                         "problem_topic": "Test",
                     }
@@ -142,7 +134,9 @@ class AdapterTest(unittest.TestCase):
                 "${HARBOR_LLM_KWARGS:-{}}",
             )
             self.assertEqual(config["verifier"]["env"]["JUDGE_MODEL"], "${MODEL}")
-            self.assertNotIn("Gold marker 42", (task / "instruction.md").read_text())
+            instruction = (task / "instruction.md").read_text()
+            self.assertIn('Who said "hello"?', instruction)
+            self.assertNotIn("Gold marker 42", instruction)
             self.assertEqual(
                 json.loads((task / "tests/reference.json").read_text())["answer"],
                 "Gold marker 42",

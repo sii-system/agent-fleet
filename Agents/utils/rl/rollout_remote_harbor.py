@@ -25,7 +25,7 @@ from hashlib import sha256
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from math import isfinite
-from pathlib import Path
+from pathlib import Path, PurePath
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 from uuid import uuid4
@@ -36,7 +36,6 @@ DEFAULT_DATASET_NAME = os.environ.get("RL_DATASET_NAME", "seta")
 DEFAULT_DATASET_ROOT = Path(os.environ.get("RL_DATASET_ROOT", "/workspace/seta-env/Harbor-Dataset"))
 DEFAULT_MODEL_NAME = os.environ.get("RL_MODEL_NAME", "minimax2.7")
 DEFAULT_API_BASE = os.environ.get("RL_API_BASE", "")
-DEFAULT_API_KEY = os.environ.get("RL_API_KEY", "")
 DEFAULT_API_KEY_MODE = os.environ.get("RL_API_KEY_MODE", "static").strip().lower()
 DEFAULT_OPIK_PROJECT_NAME = os.environ.get("OPIK_PROJECT_NAME", "")
 DEFAULT_ENVIRONMENT_TYPE = os.environ.get("RL_ENVIRONMENT_TYPE", "docker").strip().lower()
@@ -526,7 +525,7 @@ def _dataset_roots() -> dict[str, Path]:
             roots[name.strip()] = Path(path.strip())
         else:
             roots[Path(item).name] = Path(item)
-    return {name: root.resolve() for name, root in roots.items()}
+    return roots
 
 
 def _task_sort_key(path: Path) -> tuple[int, int | str]:
@@ -537,15 +536,15 @@ def _dataset_root(dataset_name: str | None = None, dataset_root: str | None = No
     roots = _dataset_roots()
     selected_dataset = dataset_name or DEFAULT_DATASET_NAME
     _validated_command_arg_id(selected_dataset, label="dataset_name")
-    root = roots.get(selected_dataset)
-    if root is None:
+    configured = roots.get(selected_dataset)
+    if configured is None:
         raise ValueError(f"unknown dataset_name={dataset_name!r}; known={sorted(roots)}")
+    root = configured.resolve()
     if dataset_root:
-        requested_root = Path(str(dataset_root).strip()).resolve()
-        if requested_root not in roots.values():
-            raise ValueError("dataset_root must match a configured dataset root")
-        if requested_root != root:
-            raise ValueError("dataset_root does not match dataset_name")
+        # Only resolve host configuration. A client path is an assertion, never a lookup.
+        requested = PurePath(str(dataset_root).strip())
+        if requested not in (configured, root):
+            raise ValueError("dataset_root must match the configured root for dataset_name")
     if not root.is_dir():
         raise FileNotFoundError(f"dataset root does not exist: {root}")
     return root
@@ -702,7 +701,6 @@ def _enqueue_request(request: dict[str, Any]) -> tuple[str, Path]:
         "model_name": model_name,
         "opik_project_name": opik_project_name,
         "api_base": api_base,
-        "api_key_mode": DEFAULT_API_KEY_MODE,
         "environment_type": environment_type,
         "queue_dir": str(queue_dir),
         "zellij_session": zellij_session,
@@ -818,7 +816,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json(HTTPStatus.OK, {
                     "status": "ok",
                     "mode": "rollout",
-                    "dataset_roots": {name: str(path) for name, path in _dataset_roots().items()},
+                    "dataset_roots": {name: str(path.resolve()) for name, path in _dataset_roots().items()},
                     "disabled_task_ids": sorted(_disabled_task_ids()),
                     "default_dataset": DEFAULT_DATASET_NAME,
                     "default_agent": os.environ.get("RL_AGENT", "claude-code"),
@@ -842,7 +840,7 @@ class Handler(BaseHTTPRequestHandler):
                 datasets = []
                 for name, root in sorted(_dataset_roots().items()):
                     tasks = list_dataset_tasks(name)
-                    datasets.append({"name": name, "root": str(root), "task_count": len(tasks), "disabled_task_ids": sorted(_disabled_task_ids())})
+                    datasets.append({"name": name, "root": str(root.resolve()), "task_count": len(tasks), "disabled_task_ids": sorted(_disabled_task_ids())})
                 self._send_json(HTTPStatus.OK, {"datasets": datasets})
                 return
             prefix = "/datasets/"

@@ -294,6 +294,7 @@ jobs:
           HARBOR_CLAUDE_CODE_DIR: ${{ github.workspace }}/Agents/Harbor-claude-code
           BASE_URL_RAW: ${{ vars.LLM_REVIEW_BASE_URL }}
           API_KEY: ${{ secrets.LLM_REVIEW_API_KEY }}
+          VERIFIER_API_KEY: &verifier_key ${{ env.HARBOR_NIGHTLY_VERIFIER_SOURCE == 'override' && secrets.HARBOR_NIGHTLY_VERIFIER_API_KEY || '' }}
           ANTHROPIC_AUTH_TOKEN: ${{ secrets.LLM_REVIEW_API_KEY }}
           HARBOR_ANTHROPIC_AUTH_TOKEN: ${{ secrets.LLM_REVIEW_API_KEY }}
           MODEL: ${{ vars.HARBOR_NIGHTLY_MODEL || vars.LLM_REVIEW_MODEL }}
@@ -330,6 +331,11 @@ jobs:
             echo "::error::LLM_REVIEW_API_KEY is empty" >&2
             exit 1
           fi
+          case "${HARBOR_NIGHTLY_VERIFIER_SOURCE:-}" in
+            run) export OPENAI_API_KEY="$API_KEY" ;;
+            override) export OPENAI_API_KEY="${VERIFIER_API_KEY:?Missing verifier credential}" ;;
+          esac
+          unset VERIFIER_API_KEY
           export BASE_URL="${BASE_URL_RAW%/chat/completions}"
           export OPIK_PROJECT_NAME="$(date -u +'%Y-%m-%d-%H')-harbor-self-hosted-nightly"
           export HARBOR_TASK_IMAGE_BENCHMARK="$BENCHMARK"
@@ -456,6 +462,7 @@ jobs:
         if: ${{ !cancelled() && steps.harbor.outcome != 'skipped' }}
         env:
           API_KEY: ${{ secrets.LLM_REVIEW_API_KEY }}
+          VERIFIER_API_KEY: *verifier_key
           OPIK_API_KEY: ${{ secrets.OPIK_API_KEY }}
           RUNFIELD_PASSWORD: ${{ env.BACKEND == 'runfield' && secrets.RUNFIELD_PASSWORD || '' }}
           OUTPUT_PATH: ${{ steps.params.outputs.output_path }}
@@ -477,6 +484,7 @@ jobs:
         if: ${{ !cancelled() && steps.harbor.outcome != 'skipped' && steps.permissions.outcome == 'success' && steps.cleanup.outcome == 'success' }}
         env:
           API_KEY: ${{ secrets.LLM_REVIEW_API_KEY }}
+          VERIFIER_API_KEY: *verifier_key
           OPIK_API_KEY: ${{ secrets.OPIK_API_KEY }}
           RUNFIELD_PASSWORD: ${{ env.BACKEND == 'runfield' && secrets.RUNFIELD_PASSWORD || '' }}
           OUTPUT_PATH: ${{ steps.params.outputs.output_path }}

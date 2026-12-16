@@ -129,7 +129,12 @@ def configure_benchmark_models(benchmark: str) -> None:
     if not key or "\n" in key or "\r" in key:
         raise PreflightError("Benchmark model preflight requires a valid API credential")
     is_tau = benchmark == "sierra-research/tau3-bench"
-    exported = {"OPENAI_BASE_URL": root, "OPENAI_API_BASE": root, "OPENAI_API_KEY": key}
+    # The workflow injects the selected credential only into steps that need it.
+    exported = {
+        "OPENAI_BASE_URL": root,
+        "OPENAI_API_BASE": root,
+        "HARBOR_NIGHTLY_VERIFIER_SOURCE": "override" if separate_url else "run",
+    }
     selected = []
     for variable in model_vars:
         model = os.environ.get(variable, run_model).strip()

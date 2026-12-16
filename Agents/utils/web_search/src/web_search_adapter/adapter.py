@@ -33,9 +33,10 @@ class Example:
     answer_type: str | None = None
 
 
-def _decrypt(value: str, password: str) -> str:
+def _decode_browsecomp(value: str, canary: str) -> str:
+    # BrowseComp specifies a repeating XOR mask derived from the row's public canary.
     encrypted = base64.b64decode(value, validate=True)
-    digest = hashlib.sha256(password.encode()).digest()
+    digest = hashlib.sha256(canary.encode()).digest()
     key = (digest * (len(encrypted) // len(digest) + 1))[: len(encrypted)]
     return bytes(a ^ b for a, b in zip(encrypted, key)).decode()
 
@@ -54,8 +55,8 @@ def load_browsecomp(path: Path) -> list[Example]:
     return [
         Example(
             str(i),
-            _decrypt(row["problem"], row["canary"]),
-            _decrypt(row["answer"], row["canary"]),
+            _decode_browsecomp(row["problem"], row["canary"]),
+            _decode_browsecomp(row["answer"], row["canary"]),
             row.get("problem_topic", "").strip(),
         )
         for i, row in enumerate(rows)
