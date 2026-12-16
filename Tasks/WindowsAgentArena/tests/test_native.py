@@ -71,6 +71,45 @@ class NativeTests(unittest.TestCase):
                 self.assertEqual(plan['backend'], backend)
         self.assertFalse(output.exists())
 
+    def test_pdf_metrics_read_text_and_compare_content(self):
+        from contextlib import chdir
+
+        import pymupdf
+        from desktop_env.evaluators.metrics.pdf import extract_answers_from_pdf
+        from desktop_env.evaluators.metrics.vscode import compare_pdf_content
+
+        def pdf_bytes(text):
+            with pymupdf.open() as doc:
+                doc.new_page().insert_text((72, 72), text)
+                return doc.tobytes()
+
+        with chdir(self.root):  # The pinned metric writes temp.pdf in the working directory.
+            content = pdf_bytes('answer = yes')
+            Path('answer.pdf').write_bytes(content)
+            self.assertEqual(extract_answers_from_pdf('answer.pdf'), ['yes'])
+            self.assertTrue(compare_pdf_content(content, content, 0.95))
+            self.assertFalse(compare_pdf_content(content, pdf_bytes('answer = no'), 0.95))
+
+    def test_archive_getter_validates_password_and_member(self):
+        import py7zr
+        from desktop_env.evaluators.getters import fileexplorer
+
+        def encrypted_archive(member):
+            archive = io.BytesIO()
+            with py7zr.SevenZipFile(archive, 'w', password='test-password',
+                                    filters=[{'id': py7zr.FILTER_CRYPTO_AES256_SHA256}]) as writer:
+                writer.writestr(b'hello world', member)
+            return archive.getvalue()
+
+        env = Mock()
+        config = {'filename': 'projects.7z', 'password': 'test-password'}
+        env.controller.get_file.return_value = encrypted_archive('OldProjects/example.txt')
+        self.assertEqual(fileexplorer.get_zipped_folder_in_desktop(env, config), 'true')
+        wrong = {**config, 'password': 'wrong'}
+        self.assertEqual(fileexplorer.get_zipped_folder_in_desktop(env, wrong), 'false')
+        env.controller.get_file.return_value = encrypted_archive('other.txt')
+        self.assertEqual(fileexplorer.get_zipped_folder_in_desktop(env, config), 'false')
+
     def test_native_metric_composition_and_infeasible_scoring(self):
         from waa_benchmark.desktop import create_desktop
         env = create_desktop('guest', self.root, screen_size=(1280, 720), action_space='pyautogui')

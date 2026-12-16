@@ -162,8 +162,8 @@ jobs:
       PYTHONDONTWRITEBYTECODE: "1"
       HARBOR_WAA_CACHE_DIR: ${{ github.workspace }}/.waa-test-cache
       HARBOR_WAA_ENV_DIR: ${{ github.workspace }}/.waa-test-env
-      WAA_TEST_PCAGENT_RUNTIME: ${{ github.workspace }}/.waa-test-cache/runtime/2927fe55005d1be75d5a9188c0045f73ba28d192
-      WAA_TEST_RUNTIME: ${{ github.workspace }}/.waa-test-cache/runtime/2927fe55005d1be75d5a9188c0045f73ba28d192
+      WAA_TEST_PCAGENT_RUNTIME: ${{ github.workspace }}/.waa-test-cache/runtime-v2/2927fe55005d1be75d5a9188c0045f73ba28d192
+      WAA_TEST_RUNTIME: ${{ github.workspace }}/.waa-test-cache/runtime-v2/2927fe55005d1be75d5a9188c0045f73ba28d192
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -185,7 +185,7 @@ jobs:
       - name: Run original WAA native and Harbor trial integration tests
         env:
           WAA_TEST_BENCHMARK: waa
-          WAA_TEST_RUNTIME: ${{ github.workspace }}/.waa-test-cache/runtime/6d39ed88c545a0d40a7a02e39b928e278df7332b
+          WAA_TEST_RUNTIME: ${{ github.workspace }}/.waa-test-cache/runtime-v2/6d39ed88c545a0d40a7a02e39b928e278df7332b
         run: |
           set -euo pipefail
           .waa-test-env/bin/python -m unittest discover -s Tasks/WindowsAgentArena/tests -p test_native.py -v
