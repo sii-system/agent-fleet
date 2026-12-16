@@ -16,6 +16,10 @@ JSON_CONFIGS = (
 )
 
 
+class RedactionError(ValueError):
+    """A redaction failure with a fixed, safe diagnostic."""
+
+
 def credential_values(environment):
     values = set()
 
@@ -40,7 +44,11 @@ def credential_values(environment):
         if SECRET_NAME.search(name):
             values.add(value)
         if name in JSON_CONFIGS:
-            collect(json.loads(value), name == "OPENCODE_RUNTIME_SECRETS_JSON")
+            try:
+                config = json.loads(value)
+            except json.JSONDecodeError:
+                raise RedactionError("invalid JSON in credential configuration") from None
+            collect(config, name == "OPENCODE_RUNTIME_SECRETS_JSON")
         if name in ("ANTHROPIC_CUSTOM_HEADERS", "HARBOR_ANTHROPIC_CUSTOM_HEADERS"):
             for line in value.splitlines():
                 _, separator, header = line.partition(":")
@@ -63,9 +71,9 @@ def redact(directory, values):
     files = []
     for path in directory.rglob("*"):
         if path.is_symlink():
-            raise ValueError("symlink in staged artifacts")
+            raise RedactionError("symlink in staged artifacts")
         if any(value in os.fsencode(path.relative_to(directory)) for value in values):
-            raise ValueError("credential in artifact filename")
+            raise RedactionError("credential in artifact filename")
         if path.is_file():
             files.append(path)
             data = path.read_bytes()
@@ -75,7 +83,7 @@ def redact(directory, values):
     for path in files:
         data = path.read_bytes()
         if any(value in data for value in values):
-            raise ValueError("credential remains in staged artifacts")
+            raise RedactionError("credential remains in staged artifacts")
 
 
 def main():
@@ -84,11 +92,17 @@ def main():
     args = parser.parse_args()
     try:
         redact(args.directory, credential_values(os.environ))
-    except (OSError, ValueError):
-        # Parser errors and paths may contain credentials; do not print them.
-        print("::error::Artifact redaction failed; refusing to upload", file=sys.stderr)
-        return 1
-    return 0
+    except RedactionError as exc:
+        reason = str(exc)
+    except OSError:
+        reason = "could not read or write staged artifacts"
+    except ValueError:
+        reason = "invalid input to artifact redaction"
+    else:
+        return 0
+    # Raw exceptions can include credential values or private paths.
+    print(f"::error::Artifact redaction failed ({reason}); refusing to upload", file=sys.stderr)
+    return 1
 
 
 if __name__ == "__main__":

@@ -1,4 +1,6 @@
 import importlib.util
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -57,6 +59,34 @@ class RedactionTest(unittest.TestCase):
                     (root / "link").symlink_to(root / "missing")
                 with self.assertRaises(ValueError):
                     redactor.redact(root, [b"fake-secret"])
+
+    def test_cli_reports_why_upload_was_refused_without_sensitive_details(self):
+        for kind, reason in (
+            ("filename", "credential in artifact filename"),
+            ("symlink", "symlink in staged artifacts"),
+            ("config", "invalid JSON in credential configuration"),
+        ):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                environment = {"API_KEY": "fake-secret"}
+                if kind == "filename":
+                    (root / "fake-secret.log").touch()
+                elif kind == "symlink":
+                    (root / "fake-secret.log").symlink_to(root / "missing")
+                else:
+                    environment["HARBOR_LLM_KWARGS"] = "fake-secret"
+                result = subprocess.run(
+                    [sys.executable, SPEC.origin, tmp],
+                    env=environment,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(result.returncode, 1)
+                self.assertIn(reason, result.stderr)
+                self.assertIn("refusing to upload", result.stderr)
+                self.assertNotIn(tmp, result.stderr)
+                self.assertNotIn("fake-secret", result.stderr)
 
 
 if __name__ == "__main__":
