@@ -142,6 +142,41 @@ class RunfieldRuntimePreflightTests(unittest.TestCase):
                     {"RUNFIELD_TOOLKITS": json.dumps(value)}, opener=object()
                 )
 
+    def test_ignores_ready_microvm_nodes_without_container_archive_transfer(self):
+        payload = _status()
+        payload["result"]["nodes"].append(
+            {
+                "node_id": "pool-microvm",
+                "reachable": True,
+                "status": {"ready": True, "capabilities": {"backend": "microvm"}},
+            }
+        )
+        message = validate_runfield_launch(
+            {"RUNFIELD_CONTROLLER_ENDPOINT": "http://controller"},
+            opener=_Opener(payload),
+        )
+        self.assertIn("native archive transfer on 1 ready Nodes", message)
+
+    def test_rejects_cluster_with_only_vm_nodes_ready(self):
+        payload = _status()
+        payload["result"]["nodes"] = [
+            {
+                "node_id": "pool-fullvm",
+                "reachable": True,
+                "status": {"ready": True, "capabilities": {"backend": "fullvm"}},
+            },
+            {
+                "node_id": "pool-microvm",
+                "reachable": True,
+                "status": {"ready": True, "capabilities": {"backend": "microvm"}},
+            },
+        ]
+        with self.assertRaisesRegex(ValueError, "no schedulable ready container Nodes"):
+            validate_runfield_launch(
+                {"RUNFIELD_CONTROLLER_ENDPOINT": "http://controller"},
+                opener=_Opener(payload),
+            )
+
     def test_rejects_mutable_versions_before_network_access(self):
         config = {
             "AGENT": "opencode",

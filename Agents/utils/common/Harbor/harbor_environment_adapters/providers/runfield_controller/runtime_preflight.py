@@ -59,12 +59,7 @@ def validate_runfield_launch(
         raise ValueError("Runfield Controller status response is invalid JSON") from error
     result = _validated_status_result(envelope)
     ready_nodes = [
-        node
-        for node in result["nodes"]
-        if node.get("reachable") is True
-        and isinstance(node.get("status"), dict)
-        and node["status"].get("ready") is True
-        and (node["status"].get("capabilities") or {}).get("backend") != "fullvm"
+        node for node in result["nodes"] if _is_ready_container_node(node)
     ]
     if not ready_nodes:
         raise ValueError("Runfield Controller has no schedulable ready container Nodes")
@@ -78,6 +73,17 @@ def validate_runfield_launch(
             + ", ".join(missing_archive)
         )
     return f"Runfield native archive transfer on {len(ready_nodes)} ready Nodes"
+
+
+def _is_ready_container_node(node: dict[str, Any]) -> bool:
+    status = node.get("status")
+    if node.get("reachable") is not True or not isinstance(status, dict):
+        return False
+    if status.get("ready") is not True:
+        return False
+    capabilities = status.get("capabilities")
+    backend = capabilities.get("backend") if isinstance(capabilities, dict) else None
+    return backend in {None, "", "container"}
 
 
 def _validated_status_result(envelope: Any) -> dict[str, Any]:
