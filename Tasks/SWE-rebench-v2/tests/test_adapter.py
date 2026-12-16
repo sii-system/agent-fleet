@@ -476,6 +476,12 @@ def test_pr_description_is_safe_instruction_fallback(tmp_path: Path) -> None:
     assert "+new" not in (task_dir / "instruction.md").read_text()
 
 
+def test_ruby_parser_ignores_malformed_suite_headers() -> None:
+    parse = _load_verifier_parser().NAME_TO_PARSER["parse_log_ruby_v1"]
+    log = "StorageXML_2\n" + "A" * 24 + "!\n  test_store   PASS (0.02s)\n"
+    assert parse(log) == {"StorageXML_2::test_store": "PASSED"}
+
+
 def test_verifier_uses_official_parser_and_exact_passed_set() -> None:
     parser = _load_verifier_parser()
     config = {

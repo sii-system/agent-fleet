@@ -153,7 +153,7 @@ class PreflightTest(unittest.TestCase):
                 self.assertEqual(exported, {
                     "EXISTING": "value", "OPENAI_BASE_URL": "https://run.invalid/v1",
                     "OPENAI_API_BASE": "https://run.invalid/v1",
-                    "OPENAI_API_KEY": "fake-run-key", **roles,
+                    "HARBOR_NIGHTLY_VERIFIER_SOURCE": "run", **roles,
                 })
                 self.assertNotIn("fake-run-key", log)
 
@@ -184,7 +184,9 @@ class PreflightTest(unittest.TestCase):
                     root, "run-model", key, "chat/completions"
                 )] if needs_probe else [])
                 self.assertEqual(exported["OPENAI_BASE_URL"], root)
-                self.assertEqual(exported["OPENAI_API_KEY"], key)
+                self.assertEqual(exported["HARBOR_NIGHTLY_VERIFIER_SOURCE"], "override")
+                self.assertNotIn("OPENAI_API_KEY", exported)
+                self.assertNotIn(key, exported.values())
                 self.assertNotIn(key, log)
 
     def test_failed_override_leaves_existing_environment_output_untouched(self):

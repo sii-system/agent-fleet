@@ -12,7 +12,10 @@ WORKFLOWS = [
     ROOT / '.github/workflows/harbor-self-hosted-nightly.yml',
 ]
 FIXTURE = (ROOT / '.github/scripts/tests/fixtures/harbor-joint-summary.md').read_text()
-
+FAKE_LLM = 'fake-llm-secret-for-test'
+FAKE_OPIK = 'fake-opik-secret-for-test'
+FAKE_VERIFIER = 'fake-verifier-secret-for-test'
+SAMPLE = f'{FAKE_LLM} {FAKE_OPIK} {FAKE_VERIFIER}'
 
 
 class SummaryPublishingTest(unittest.TestCase):
@@ -27,7 +30,7 @@ class SummaryPublishingTest(unittest.TestCase):
         run = root / 'run'
         run.mkdir()
         return {
-            'API_KEY': 'fake-llm-secret-for-test', 'OPIK_API_KEY': 'fake-opik-secret-for-test',
+            'API_KEY': FAKE_LLM, 'OPIK_API_KEY': FAKE_OPIK, 'VERIFIER_API_KEY': FAKE_VERIFIER,
             'GITHUB_WORKSPACE': str(ROOT), 'RUNNER_TEMP': str(root),
             'GITHUB_ENV': str(root / 'env'),
             'OUTPUT_PATH': str(run), 'GITHUB_OUTPUT': str(root / 'outputs'),
@@ -43,12 +46,12 @@ class SummaryPublishingTest(unittest.TestCase):
             with self.subTest(workflow=workflow.name), tempfile.TemporaryDirectory() as tmp:
                 env = self.environment(Path(tmp))
                 source = Path(env['OUTPUT_PATH']) / 'summary.txt'
-                original = env['API_KEY'] + ' ' + env['OPIK_API_KEY'] + '\n'
+                original = SAMPLE + '\n'
                 source.write_text(original)
                 result = self.run_step(workflow, 'Stage and redact artifacts', env)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 staged = Path(Path(env['GITHUB_ENV']).read_text().strip().split('=', 1)[1])
-                self.assertEqual((staged / 'summary.txt').read_text(), '*** ***\n')
+                self.assertEqual((staged / 'summary.txt').read_text(), '*** *** ***\n')
                 self.assertEqual(source.read_text(), original)
 
     def test_failed_artifact_staging_still_publishes_the_redacted_joint_report(self):
@@ -57,7 +60,7 @@ class SummaryPublishingTest(unittest.TestCase):
                 root = Path(tmp)
                 env = self.environment(root)
                 source = Path(env['OUTPUT_PATH']) / 'summary.md'
-                original = FIXTURE + '\n' + env['API_KEY'] + ' ' + env['OPIK_API_KEY']
+                original = FIXTURE + '\n' + SAMPLE
                 source.write_text(original)
                 Path(env['HEALTH_SUMMARY']).write_text('The benchmark health gate failed.\n')
                 prepared = self.run_step(workflow, 'Prepare run summary', env)
@@ -75,6 +78,7 @@ class SummaryPublishingTest(unittest.TestCase):
                 self.assertIn('The benchmark health gate failed.', text)
                 self.assertNotIn(env['API_KEY'], text)
                 self.assertNotIn(env['OPIK_API_KEY'], text)
+                self.assertNotIn(FAKE_VERIFIER, text)
                 self.assertNotIn('Joint summary.md unavailable', text)
 
     def test_missing_report_leaves_health_fallback_available(self):
