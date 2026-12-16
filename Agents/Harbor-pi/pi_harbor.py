@@ -59,6 +59,13 @@ class AgentFleetPi(Pi):
         self._deferred_shared_setup = False
         await super().setup(environment)
 
+    _SHARED_VERSION_READ = (
+        'shared_version=""; '
+        'if [ -f "$shared_runtime/VERSION" ]; then '
+        '  IFS= read -r shared_version < "$shared_runtime/VERSION" || true; '
+        "fi; "
+    )
+
     def _shared_runtime_bootstrap_command(self) -> str:
         """Verify the attached runtime and link its executables before the first Pi command."""
         version = str(self.version() or os.environ.get("PI_VERSION", "0.81.1"))
@@ -68,8 +75,10 @@ class AgentFleetPi(Pi):
             "shared_runtime=/opt/runfield/toolkits/pi; "
             'mkdir -p /installed-agent "$HOME/.local/bin" "$HOME/.pi/agent" || exit $?; '
             'mkdir -p "/logs/agent" 2>/dev/null || echo "cannot create /logs/agent; pi log capture disabled" >&2; '
+            f"{self._SHARED_VERSION_READ}"
             'if [ -x "$shared_runtime/bin/node" ] && [ -x "$shared_runtime/bin/pi" ] && '
-            '   [ -f "$shared_runtime/VERSION" ] && [ "$(cat "$shared_runtime/VERSION")" = "$pi_version" ]; then '
+            '   [ -n "$pi_version" ] && [ -f "$shared_runtime/VERSION" ] && '
+            '   { [ "$shared_version" = "$pi_version" ] || [ "$shared_version" = "pi $pi_version" ]; }; then '
             '  ln -sf "$shared_runtime/bin/node" "$HOME/.local/bin/node" && '
             '  ln -sf "$shared_runtime/bin/pi" "$HOME/.local/bin/pi" || exit $?; '
             '  export PATH="$HOME/.local/bin:$shared_runtime/bin:$PATH"; '
@@ -107,8 +116,10 @@ class AgentFleetPi(Pi):
                 'node_tar="${PI_NODE_RUNTIME_PATH:-$cache_dir/pi-node-runtime.tar.gz}"; '
                 'mkdir -p "$HOME/.local/bin" "$HOME/.pi/agent"; '
                 'mkdir -p "/logs/agent" 2>/dev/null || echo "cannot create /logs/agent; pi log capture disabled" >&2; '
+                f"{self._SHARED_VERSION_READ}"
                 'if [ -x "$shared_runtime/bin/node" ] && [ -x "$shared_runtime/bin/pi" ] && '
-                '   [ -f "$shared_runtime/VERSION" ] && [ "$(cat "$shared_runtime/VERSION")" = "$pi_version" ]; then '
+                '   [ -n "$pi_version" ] && [ -f "$shared_runtime/VERSION" ] && '
+                '   { [ "$shared_version" = "$pi_version" ] || [ "$shared_version" = "pi $pi_version" ]; }; then '
                 '  ln -sf "$shared_runtime/bin/node" "$HOME/.local/bin/node"; '
                 '  ln -sf "$shared_runtime/bin/pi" "$HOME/.local/bin/pi"; '
                 '  export PATH="$HOME/.local/bin:$shared_runtime/bin:$PATH"; '

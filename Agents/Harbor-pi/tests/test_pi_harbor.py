@@ -125,7 +125,7 @@ class AgentFleetPiTests(unittest.TestCase):
 
         command = str(agent.agent_commands[-1]["command"])
         self.assertIn("/opt/agent-fleet/runtime/pi", command)
-        self.assertIn('[ "$(cat "$shared_runtime/VERSION")" = "$pi_version" ]', command)
+        self.assertIn('[ "$shared_version" = "$pi_version" ] || [ "$shared_version" = "pi $pi_version" ]', command)
         self.assertIn('ln -sf "$shared_runtime/bin/pi"', command)
         self.assertIn("pi-node-runtime.tar.gz", command)
         self.assertIn('if [ -f "$node_tar" ]; then', command)
@@ -208,7 +208,7 @@ class AgentFleetPiTests(unittest.TestCase):
                 wrapped_cmd,
             )
             self.assertIn(
-                '[ "$(cat "$shared_runtime/VERSION")" = "$pi_version" ]',
+                '[ "$shared_version" = "$pi_version" ] || [ "$shared_version" = "pi $pi_version" ]',
                 wrapped_cmd,
             )
             self.assertIn(
@@ -231,7 +231,6 @@ class AgentFleetPiTests(unittest.TestCase):
             (runtime_root / "bin/pi").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
             (runtime_root / "bin/node").chmod(0o755)
             (runtime_root / "bin/pi").chmod(0o755)
-            (runtime_root / "VERSION").write_text("1.3.0\n", encoding="utf-8")
             fake_home = Path(tmpdir) / "home"
             fake_installed = Path(tmpdir) / "installed-agent"
             bootstrap = (
@@ -245,33 +244,44 @@ class AgentFleetPiTests(unittest.TestCase):
                 "PI_MODELS_CONFIG": '{"models":1}',
                 "PI_SETTINGS_CONFIG": '{"settings":2}',
             }
-            ok = subprocess.run(
-                ["/bin/bash", "-c", bootstrap],
-                env=env,
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            self.assertEqual(ok.returncode, 0, ok.stderr)
-            self.assertTrue((fake_home / ".local/bin/pi").is_symlink())
-            self.assertEqual(
-                (fake_home / ".pi/agent/models.json").read_text(encoding="utf-8"),
-                '{"models":1}\n',
-            )
+            for version_text in (
+                "1.3.0\n",
+                "1.3.0",
+                "pi 1.3.0\nnode v22.24.0 linux-x64-glibc-217\ntask-libc glibc\n",
+            ):
+                (runtime_root / "VERSION").write_text(version_text, encoding="utf-8")
+                ok = subprocess.run(
+                    ["/bin/bash", "-c", bootstrap],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(ok.returncode, 0, f"{version_text!r}: {ok.stderr}")
+                self.assertTrue((fake_home / ".local/bin/pi").is_symlink())
+                self.assertEqual(
+                    (fake_home / ".pi/agent/models.json").read_text(encoding="utf-8"),
+                    '{"models":1}\n',
+                )
 
-            (runtime_root / "VERSION").write_text("9.9.9\n", encoding="utf-8")
-            bad = subprocess.run(
-                ["/bin/bash", "-c", bootstrap],
-                env=env,
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            self.assertEqual(bad.returncode, 1)
-            self.assertIn(
-                "required shared Pi runtime is unavailable or has the wrong version: 1.3.0",
-                bad.stderr,
-            )
+            for bad_version_text in (
+                "9.9.9\n",
+                "pi 9.9.9\nnode v22.24.0 linux-x64-glibc-217\n",
+                "claude-code 1.3.0\n",
+            ):
+                (runtime_root / "VERSION").write_text(bad_version_text, encoding="utf-8")
+                bad = subprocess.run(
+                    ["/bin/bash", "-c", bootstrap],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(bad.returncode, 1, f"unexpectedly accepted {bad_version_text!r}")
+                self.assertIn(
+                    "required shared Pi runtime is unavailable or has the wrong version: 1.3.0",
+                    bad.stderr,
+                )
 
     def test_non_preinstalled_setup_delegates_to_super_without_inline_bootstrap(self) -> None:
         exec_calls: list[dict[str, object]] = []
