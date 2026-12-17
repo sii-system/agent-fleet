@@ -20,6 +20,7 @@ from urllib.parse import quote, urlencode
 from urllib.request import HTTPSHandler, ProxyHandler, Request, build_opener
 
 from .oci import DOCKER_MANIFEST, normalize_oci_image_config
+from .oci_layers import RUNFIELD_MAX_OCI_LAYERS, ensure_runfield_layer_limit
 
 SKOPEO_COPY_ATTEMPTS = 3
 SKOPEO_COPY_RETRY_DELAY_SECONDS = 3
@@ -302,6 +303,21 @@ class SkopeoPublisher:
         repository = re.sub(r":[^/]+$", "", ref.partition("@")[0])
         return f"{repository}@{digest}", digest
 
+    def _runfield_source(self, source: str, archive: Path | None, work: Path) -> Path | None:
+        """Return a local archive, or None for a direct upstream mirror."""
+        if archive is None:
+            upstream = self._image_url(source)
+            metadata = self._run(["skopeo", "inspect", "--no-tags", "--no-creds", upstream])
+            layers = json.loads(metadata)["Layers"] or []
+            if 1 <= len(layers) <= RUNFIELD_MAX_OCI_LAYERS and len(set(layers)) == len(layers):
+                return None
+            archive = work / "upstream.tar"
+            self._run([
+                "skopeo", "copy", "--src-no-creds", "--dest-compress-format", "gzip",
+                upstream, f"oci-archive:{archive}",
+            ])
+        return ensure_runfield_layer_limit(archive, work / "runfield.tar", log=log)
+
     def copy(
         self, source: str, destination: str, *, source_is_archive: bool = False
     ) -> dict[str, str]:
@@ -317,23 +333,26 @@ class SkopeoPublisher:
         command.append(
             "--dest-tls-verify=true" if self.tls_verify else "--dest-tls-verify=false"
         )
-        if not source_is_archive and is_runfield_registry():
-            # Do not forward the destination auth file or insecure HTTP setting.
-            command.append("--src-no-creds")
-        elif not source_is_archive:
-            command.extend(["--src-authfile", self._authfile])
-            command.append("--src-tls-verify=true" if self.tls_verify else "--src-tls-verify=false")
-        source_ref = (
-            f"oci-archive:{source}" if source_is_archive else self._image_url(source)
-        )
         # `--digestfile` captures the manifest digest produced by skopeo's
         # v2s2 conversion. Read it independently from a subsequent inspect so
         # a successful copy cannot silently record a different target tag.
-        with tempfile.NamedTemporaryFile(
-            prefix="skopeo-digest-", delete=False
-        ) as handle:
-            digest_path = Path(handle.name)
-        try:
+        with tempfile.TemporaryDirectory(prefix="skopeo-copy-") as directory:
+            work = Path(directory)
+            runfield = is_runfield_registry()
+            archive = Path(source) if source_is_archive else None
+            if runfield:
+                archive = self._runfield_source(source, archive, work)
+            if archive is not None:
+                source_ref = f"oci-archive:{archive}"
+            else:
+                source_ref = self._image_url(source)
+                if runfield:
+                    # Do not forward the destination auth file or insecure HTTP setting.
+                    command.append("--src-no-creds")
+                else:
+                    command.extend(["--src-authfile", self._authfile])
+                    command.append("--src-tls-verify=true" if self.tls_verify else "--src-tls-verify=false")
+            digest_path = work / "digest"
             copy_command = [
                 *command,
                 "--digestfile",
@@ -341,7 +360,7 @@ class SkopeoPublisher:
                 source_ref,
                 self._image_url(destination),
             ]
-            catalog = RegistryClient(self.target, self) if is_runfield_registry() else None
+            catalog = RegistryClient(self.target, self) if runfield else None
             tag = destination.rsplit(":", 1)[1]
             before = catalog.runfield_bindings() if catalog else []
             for attempt in range(1, SKOPEO_COPY_ATTEMPTS + 1):
@@ -349,6 +368,8 @@ class SkopeoPublisher:
                     self._run(copy_command)
                     break
                 except RuntimeError as exc:
+                    if "manifest invalid:" in str(exc).lower():
+                        raise
                     # The gateway can drop the manifest PUT after 120 seconds
                     # while the registry continues converting the image.
                     if catalog and re.search(
@@ -364,8 +385,6 @@ class SkopeoPublisher:
                     )
                     time.sleep(SKOPEO_COPY_RETRY_DELAY_SECONDS)
             copied_digest = digest_path.read_text(encoding="utf-8").strip()
-        finally:
-            digest_path.unlink(missing_ok=True)
         if catalog:
             catalog.wait_for_conversion(tag, before, expected=copied_digest)
         inspected = self.inspect(destination)

@@ -133,27 +133,33 @@ def normalize_oci_image_config(raw: object) -> dict[str, object]:
     }
 
 
+def read_oci_metadata(archive: tarfile.TarFile) -> tuple[dict, dict, dict]:
+    """Read the index and digest-verified single-platform manifest and config."""
+    index = json.loads(read_member_bytes(archive, "index.json"))
+    descriptors = index.get("manifests") or []
+    if len(descriptors) != 1:
+        raise RuntimeError(
+            "expected exactly one platform manifest while reading OCI image config, "
+            f"found {len(descriptors)}"
+        )
+    descriptor = descriptors[0]
+    manifest_bytes = read_member_bytes(
+        archive, blob_member_name(str(descriptor["digest"]))
+    )
+    if digest_bytes(manifest_bytes) != descriptor["digest"]:
+        raise RuntimeError("OCI image manifest digest mismatch")
+    manifest = json.loads(manifest_bytes)
+    config = manifest.get("config")
+    if not isinstance(config, dict) or not isinstance(config.get("digest"), str):
+        raise TypeError("OCI image manifest has no config descriptor")
+    config_bytes = read_member_bytes(archive, blob_member_name(config["digest"]))
+    if digest_bytes(config_bytes) != config["digest"]:
+        raise RuntimeError("OCI image config digest mismatch")
+    return index, manifest, json.loads(config_bytes)
+
+
 def oci_archive_image_config(archive_path: Path) -> dict[str, object]:
     """Read the final image config from a local OCI archive before publishing."""
     with tarfile.open(archive_path, "r") as archive:
-        index = json.loads(read_member_bytes(archive, "index.json"))
-        descriptors = index.get("manifests") or []
-        if len(descriptors) != 1:
-            raise RuntimeError(
-                "expected exactly one platform manifest while reading OCI image config, "
-                f"found {len(descriptors)}"
-            )
-        descriptor = descriptors[0]
-        manifest_bytes = read_member_bytes(
-            archive, blob_member_name(str(descriptor["digest"]))
-        )
-        if digest_bytes(manifest_bytes) != descriptor["digest"]:
-            raise RuntimeError("OCI image manifest digest mismatch")
-        manifest = json.loads(manifest_bytes)
-        config = manifest.get("config")
-        if not isinstance(config, dict) or not isinstance(config.get("digest"), str):
-            raise TypeError("OCI image manifest has no config descriptor")
-        config_bytes = read_member_bytes(archive, blob_member_name(config["digest"]))
-        if digest_bytes(config_bytes) != config["digest"]:
-            raise RuntimeError("OCI image config digest mismatch")
-    return normalize_oci_image_config(json.loads(config_bytes))
+        _, _, config = read_oci_metadata(archive)
+    return normalize_oci_image_config(config)

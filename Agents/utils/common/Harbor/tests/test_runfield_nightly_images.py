@@ -56,6 +56,8 @@ class RunfieldImagesTest(unittest.TestCase):
                 self.assertNotIn("--src-tls-verify=false", command)
                 Path(command[command.index("--digestfile") + 1]).write_text(DIGEST)
                 return ""
+            if "--no-creds" in command and "--format" not in command:
+                return json.dumps({"Layers": [DIGEST]})
             if "--config" in command:
                 return "{}"
             return source_digest if command[-1].endswith(self.ref) else DIGEST
@@ -145,6 +147,7 @@ class RunfieldImagesTest(unittest.TestCase):
         for error in ("502 Bad Gateway", "503", "504", "timed out"):
             with (
                 self.subTest(error=error),
+                patch.object(registry, "ensure_runfield_layer_limit", return_value=Path("image.tar")),
                 patch.object(publisher, "_run", side_effect=RuntimeError("writing manifest: " + error)),
                 patch.object(registry.time, "sleep"),
                 patch.object(registry.RegistryClient, "runfield_bindings", side_effect=[
