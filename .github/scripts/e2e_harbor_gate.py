@@ -12,6 +12,7 @@ reward 0 are model outcomes and must not fail CI.
 from __future__ import annotations
 
 import argparse
+import json
 import math
 import os
 import re
@@ -20,6 +21,7 @@ from collections import Counter
 from pathlib import Path
 
 DEFAULT_MAX_HARNESS_FAILURE_RATIO = 0.10
+_MAX_RESULT_BYTES = 1 << 20
 
 # Fields sit at column 0 with no space before the colon. Section headings in the
 # same file ("reward counts:", "Harbor stats:", "result paths:") contain a space
@@ -62,9 +64,41 @@ class Verdict:
         self.stats = stats
 
 
+def _has_multimetric_rewards(result_path: str, run_root: Path) -> bool:
+    """Accept multi-metric verifier rewards when done.txt has no scalar reward."""
+    if not result_path:
+        return False
+    try:
+        candidate = Path(result_path).resolve()
+        if (
+            not candidate.is_relative_to(run_root)
+            or not candidate.is_file()
+            or candidate.stat().st_size > _MAX_RESULT_BYTES
+        ):
+            return False
+        payload = json.loads(candidate.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(payload, dict) or payload.get("exception_info"):
+        return False
+    verifier = payload.get("verifier_result")
+    rewards = verifier.get("rewards") if isinstance(verifier, dict) else None
+    return (
+        isinstance(rewards, dict)
+        and bool(rewards)
+        and all(
+            isinstance(value, (int, float))
+            and not isinstance(value, bool)
+            and math.isfinite(value)
+            for value in rewards.values()
+        )
+    )
+
+
 def queue_results(fields: dict[str, str], queue: Path) -> dict[str, int]:
     """Validate terminal records against the final monitor snapshot."""
-    tasks = (queue.parent.parent / "tasks.txt").read_text(encoding="utf-8").splitlines()
+    run_root = queue.parent.parent.resolve()
+    tasks = (run_root / "tasks.txt").read_text(encoding="utf-8").splitlines()
     total = len(tasks)
     if (not fields.get("finished_at") or fields.get("AGENT") != queue.name
             or int_field(fields, "total") != total or int_field(fields, "claimed") != total
@@ -86,10 +120,13 @@ def queue_results(fields: dict[str, str], queue: Path) -> dict[str, int]:
             if index in seen or not 1 <= index <= total or tasks[index - 1] != parts[1]:
                 raise ValueError("duplicate or unexpected queue task")
             seen.add(index)
-            if kind == "failed" or parts[3] or not parts[2]:
+            if kind == "failed" or parts[3]:
                 errors += 1
                 if kind == "done" and parts[3] == "CancelledError":
                     cancelled += 1
+            elif not parts[2]:
+                if not _has_multimetric_rewards(parts[4], run_root):
+                    errors += 1
             else:
                 reward = float(parts[2])
                 if not math.isfinite(reward):
