@@ -1,6 +1,7 @@
 import contextlib
 import importlib.util
 import io
+import json
 import os
 import tempfile
 import unittest
@@ -163,6 +164,60 @@ class QueueGateTest(unittest.TestCase):
                 self.assertEqual(gate.main([
                     "--output-path", str(self.root), "--queue-agent", "claude-code",
                 ]), 1)
+
+    def test_queue_accepts_multimetric_verifier_rewards(self):
+        first_result = self.root / "jobs" / "t1" / "result.json"
+        second_result = self.root / "jobs" / "t2" / "result.json"
+        first_result.parent.mkdir(parents=True)
+        second_result.parent.mkdir(parents=True)
+        first_result.write_text(json.dumps({
+            "exception_info": None,
+            "verifier_result": {"rewards": {"core_pass_rate": 1.0, "erosion": 0.5}},
+        }))
+        second_result.write_text(json.dumps({
+            "exception_info": None,
+            "verifier_result": {"rewards": {"core_pass_rate": 0, "erosion": 0.25}},
+        }))
+        self.done.write_text(
+            f"1\tfix-git\t\t\t{first_result}\n"
+            f"2\tsecond\t\t\t{second_result}\n"
+        )
+        verdict = gate.evaluate(self.summary, queue=self.queue, expected_trials=2)
+        self.assertTrue(verdict.passed, verdict.reasons)
+        self.assertEqual(verdict.stats["errored"], 0)
+        self.assertEqual(verdict.stats["mean_reward"], "unavailable")
+        self.assertEqual(verdict.stats["rewards"], {})
+
+    def test_queue_rejects_invalid_or_out_of_root_multimetric_results(self):
+        outside_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(outside_dir.cleanup)
+        outside = Path(outside_dir.name) / "result.json"
+        outside.write_text(json.dumps({
+            "exception_info": None,
+            "verifier_result": {"rewards": {"core_pass_rate": 1.0}},
+        }))
+        local = self.root / "jobs" / "t2" / "result.json"
+        local.parent.mkdir(parents=True)
+
+        cases = [
+            ("empty_rewards", local, json.dumps({"exception_info": None, "verifier_result": {"rewards": {}}})),
+            ("bool_metric", local, json.dumps({"exception_info": None, "verifier_result": {"rewards": {"ok": True}}})),
+            ("nonfinite_metric", local, '{"exception_info": null, "verifier_result": {"rewards": {"s": NaN}}}'),
+            ("exception_set", local, json.dumps({
+                "exception_info": {"exception_type": "RuntimeError"},
+                "verifier_result": {"rewards": {"core_pass_rate": 1.0}},
+            })),
+            ("missing_file", self.root / "jobs" / "missing.json", None),
+            ("outside_run_root", outside, None),
+        ]
+        for label, path, body in cases:
+            with self.subTest(case=label):
+                if body is not None:
+                    path.write_text(body)
+                self.done.write_text(self.first + f"2\tsecond\t\t\t{path}\n")
+                verdict = gate.evaluate(self.summary, queue=self.queue)
+                self.assertFalse(verdict.passed)
+                self.assertEqual(verdict.stats["errored"], 1)
 
 
 class EvaluateTest(unittest.TestCase):
