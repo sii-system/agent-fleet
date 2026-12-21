@@ -120,6 +120,30 @@ class RunfieldRuntimePreflightTests(unittest.TestCase):
         message = validate_runfield_launch(config, opener=_Opener(_status()))
         self.assertIn("native archive transfer on 1 ready Nodes", message)
 
+    def test_ignores_vm_nodes_without_native_archive_transfer(self):
+        payload = _status()
+        payload["result"]["nodes"].append(
+            {
+                "node_id": "pool-microvm",
+                "reachable": True,
+                "status": {"ready": True, "capabilities": {"backend": "microvm"}},
+            }
+        )
+        message = validate_runfield_launch(
+            {"RUNFIELD_CONTROLLER_ENDPOINT": "http://controller"},
+            opener=_Opener(payload),
+        )
+        self.assertIn("native archive transfer on 1 ready Nodes", message)
+
+    def test_treats_missing_backend_as_container(self):
+        payload = _status()
+        payload["result"]["nodes"][0]["status"]["capabilities"].pop("backend")
+        message = validate_runfield_launch(
+            {"RUNFIELD_CONTROLLER_ENDPOINT": "http://controller"},
+            opener=_Opener(payload),
+        )
+        self.assertIn("native archive transfer on 1 ready Nodes", message)
+
     def test_requires_a_published_digest_for_a_managed_agent(self):
         config = {
             "AGENT": "claude-code",
