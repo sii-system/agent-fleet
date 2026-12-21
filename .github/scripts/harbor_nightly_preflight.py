@@ -29,6 +29,10 @@ BENCHMARK_MODEL_VARS = {
 
 def api_root(base_url: str) -> str:
     parsed = urlsplit(base_url.strip())
+    try:
+        _ = parsed.port
+    except ValueError:
+        raise PreflightError("Set LLM_REVIEW_BASE_URL to a valid model API URL") from None
     if (
         parsed.scheme not in ("http", "https")
         or not parsed.hostname
@@ -42,6 +46,12 @@ def api_root(base_url: str) -> str:
     if not path.endswith("/v1"):
         path += "/v1"
     return urlunsplit((parsed.scheme, parsed.netloc, path, "", ""))
+
+
+def _origin(url: str) -> tuple[str, str, int]:
+    parsed = urlsplit(url)
+    default_port = 443 if parsed.scheme == "https" else 80
+    return (parsed.scheme, parsed.hostname or "", parsed.port or default_port)
 
 
 def probe(root: str, model: str, key: str, route: str) -> None:
@@ -141,7 +151,7 @@ def configure_benchmark_models(benchmark: str) -> None:
         url = url.rstrip("/").removesuffix("/v1/messages")
     root = api_root(url)
     if (is_lab and not separate_url and "ANTHROPIC_API_KEY" not in os.environ
-            and urlsplit(root)[:2] != urlsplit(run_root)[:2]):
+            and _origin(root) != _origin(run_root)):
         raise PreflightError("Set ANTHROPIC_API_KEY for a separate LAB judge endpoint")
     if not key or "\n" in key or "\r" in key:
         raise PreflightError("Benchmark model preflight requires a valid API credential")
