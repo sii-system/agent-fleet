@@ -58,13 +58,17 @@ def validate_runfield_launch(
     except (UnicodeDecodeError, json.JSONDecodeError) as error:
         raise ValueError("Runfield Controller status response is invalid JSON") from error
     result = _validated_status_result(envelope)
+    # The adapter always creates container Sandboxes (the SDK default), so only
+    # container Nodes can own a trial. VM Nodes may legitimately lack native
+    # archive transfer and must not fail the batch preflight.
     ready_nodes = [
         node
         for node in result["nodes"]
         if node.get("reachable") is True
         and isinstance(node.get("status"), dict)
         and node["status"].get("ready") is True
-        and (node["status"].get("capabilities") or {}).get("backend") != "fullvm"
+        and (node["status"].get("capabilities") or {}).get("backend", "container")
+        == "container"
     ]
     if not ready_nodes:
         raise ValueError("Runfield Controller has no schedulable ready container Nodes")
