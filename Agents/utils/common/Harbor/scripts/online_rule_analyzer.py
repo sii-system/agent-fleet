@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any
 
 STRUCTURED_PREFIX = "[ONLINE_ENV] "
-CONSOLE_RE = re.compile(r"^(?P<task_id>\d+)-(?P<task_name>.+)\.console\.log$")
+CONSOLE_RE = re.compile(r"^(?P<task_id>\d+)-(?P<task_name>.+?)(?:\.attempt-\d+)?\.console\.log$")
 JOB_LOG_RE = re.compile(r"^jobs/[^/]+/worker-[^/]+/(?P<task_id>\d+)-(?P<task_name>[^/]+)/.+/job\.log$")
 ANSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 TASK_BLOCKING_ALLOWLIST = {
