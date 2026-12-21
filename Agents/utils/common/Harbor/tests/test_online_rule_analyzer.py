@@ -157,6 +157,39 @@ class OnlineRuleAnalyzerTest(unittest.TestCase):
                 {"apt.apt-lock-permission-denied": 1},
             )
 
+    def test_retry_attempt_logs_preserve_task_name_attribution(self) -> None:
+        with tempfile.TemporaryDirectory() as root:
+            run_dir = Path(root)
+            console = run_dir / "1-fix-git.attempt-2.console.log"
+            console.write_text("AgentTimeoutError\n", encoding="utf-8")
+            analyzer = MODULE.Analyzer(
+                Namespace(run_dir=run_dir, output_dir=None, follow=False, poll_interval=1.0)
+            )
+            analyzer.run()
+            self.assertEqual(len(analyzer.events), 1)
+            self.assertEqual(analyzer.events[0].task_id, 1)
+            self.assertEqual(analyzer.events[0].task_name, "fix-git")
+
+            job_log = (
+                run_dir
+                / "jobs"
+                / "claude-code"
+                / "worker-1"
+                / "1-seta-task"
+                / "attempt-2"
+                / "2026-06-04__00-00-01"
+                / "job.log"
+            )
+            job_log.parent.mkdir(parents=True)
+            job_log.write_text("no space left on device\n", encoding="utf-8")
+            seta = MODULE.Analyzer(
+                Namespace(run_dir=run_dir, output_dir=None, follow=False, poll_interval=1.0, profile="seta")
+            )
+            seta.run()
+            self.assertEqual(len(seta.events), 1)
+            self.assertEqual(seta.events[0].task_id, 1)
+            self.assertEqual(seta.events[0].task_name, "seta-task")
+
 
 if __name__ == "__main__":
     unittest.main()

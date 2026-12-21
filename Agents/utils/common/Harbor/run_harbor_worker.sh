@@ -229,8 +229,13 @@ while true; do
   task_attempt="$(awk -F '\t' 'NR==1 { print $4 }' "$QUEUE_DIR/claims/${task_index}" 2>/dev/null || true)"
   [[ "$task_attempt" =~ ^[0-9]+$ ]] || task_attempt=1
   task_safe="$(safe_name "$task_name")"
-  task_jobs_root="$JOBS_ROOT/worker-${WORKER_ID}/${task_index}-${task_attempt}-${task_safe}"
-  task_console_log="$OUTPUT_PATH/${task_index}-${task_attempt}-${task_safe}.console.log"
+  if (( task_attempt > 1 )); then
+    task_jobs_root="$JOBS_ROOT/worker-${WORKER_ID}/${task_index}-${task_safe}/attempt-${task_attempt}"
+    task_console_log="$OUTPUT_PATH/${task_index}-${task_safe}.attempt-${task_attempt}.console.log"
+  else
+    task_jobs_root="$JOBS_ROOT/worker-${WORKER_ID}/${task_index}-${task_safe}"
+    task_console_log="$OUTPUT_PATH/${task_index}-${task_safe}.console.log"
+  fi
   early_stop_reason_file="$task_jobs_root/online-early-stop.reason"
 
   mkdir -p "$task_jobs_root"

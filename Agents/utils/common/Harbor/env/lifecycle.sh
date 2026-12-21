@@ -154,6 +154,9 @@ harbor_reset_run_state() (
   harbor_stop_analyzer
   harbor_stop_monitor
   harbor_stop_online_analysis
+  if [[ -d "$QUEUE_DIR/claims" ]]; then
+    harbor_queue stop-claims || return 1
+  fi
   rm -f "$QUEUE_DIR"/worker-*.current "$LOCK_FILE" "$WORKERS_READY_FILE" "$WORKERS_FAILED_FILE"
   rm -rf "$QUEUE_DIR/claims"
   rm -f "$QUEUE_DIR/reclaim.txt" "$QUEUE_DIR/recovery.pid" "$QUEUE_DIR/recovery.count"
