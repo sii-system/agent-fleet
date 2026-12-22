@@ -28,6 +28,19 @@ run_gen() {
     bash "$HARBOR_DIR/$script" "$out"
 }
 
+assert_no_empty_panes() {
+  local layout="$1"
+  python3 - "$layout" <<'PY'
+import re
+import sys
+from pathlib import Path
+
+text = Path(sys.argv[1]).read_text(encoding="utf-8")
+if re.search(r"pane\b[^{}]*\{\s*\}", text):
+    raise SystemExit(f"empty pane block found in {sys.argv[1]}")
+PY
+}
+
 assert_command_panes_close_on_exit() {
   local layout="$1"
   local expected_commands="$2"
@@ -42,6 +55,7 @@ assert_command_panes_close_on_exit() {
     echo "expected close_on_exit true on every command pane in $layout: commands=$commands close_on_exit=$close" >&2
     return 1
   fi
+  assert_no_empty_panes "$layout"
 }
 
 wait_for_wrapper_message() {
@@ -234,7 +248,13 @@ SH
 main() {
   local layout
 
-  # Local layout: 12 workers exercises the overview tab plus a workers tab.
+  # Local layout: 10 workers exercises a single-column workers tab (must not
+  # emit an empty right-hand pane that leaves an interactive shell running);
+  # 12 workers exercises a two-column workers tab.
+  layout="$TEST_TMP_DIR/local-layout-10.kdl"
+  run_gen gen_harbor_zellij_layout.sh "$layout" 10 >/dev/null
+  assert_command_panes_close_on_exit "$layout" 11
+
   layout="$TEST_TMP_DIR/local-layout.kdl"
   run_gen gen_harbor_zellij_layout.sh "$layout" 12 >/dev/null
   # 12 worker panes plus the monitor pane.
