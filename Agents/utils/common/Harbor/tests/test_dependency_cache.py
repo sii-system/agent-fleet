@@ -179,6 +179,41 @@ harbor_prepare_agent_runtime
         self.assertFalse((self.runtime / "local-deps-prepare.status").exists())
         self.assertFalse((self.runtime / "local-wheel-http.pid").exists())
 
+    def test_local_deps_python_prefers_py312_and_runner_with_pip(self) -> None:
+        fake_bin = self.root / "fake-bin"
+        fake_bin.mkdir()
+        py312 = fake_bin / "python3.12"
+        runner_py = self.root / "runner-python"
+        py312.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+        runner_py.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+        py312.chmod(0o755)
+        runner_py.chmod(0o755)
+
+        result = self._run_shell(
+            f'unset PYTHON_BIN\nPATH="{fake_bin}:$PATH"\n'
+            f'HARBOR_OPIK_PYTHON="{runner_py}"\n'
+            "harbor_select_local_deps_python\n"
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), "python3.12")
+
+        py312.write_text("#!/usr/bin/env bash\nexit 1\n", encoding="utf-8")
+        result = self._run_shell(
+            f'unset PYTHON_BIN\nPATH="{fake_bin}:$PATH"\n'
+            f'HARBOR_OPIK_PYTHON="{runner_py}"\n'
+            "harbor_select_local_deps_python\n"
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), str(runner_py))
+
+        result = self._run_shell(
+            f'PYTHON_BIN="/custom/python"\nPATH="{fake_bin}:$PATH"\n'
+            f'HARBOR_OPIK_PYTHON="{runner_py}"\n'
+            "harbor_select_local_deps_python\n"
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), "/custom/python")
+
 
 if __name__ == "__main__":
     unittest.main()
