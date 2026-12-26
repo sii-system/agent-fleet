@@ -67,37 +67,46 @@ while [[ "$start" -le "$TOTAL_WORKERS" ]]; do
     end="$TOTAL_WORKERS"
   fi
 
-  cat >> "$OUT" <<EOF
-  tab name="workers-${start}-${end}" {
-    pane split_direction="vertical" {
-      pane size="50%" split_direction="horizontal" {
-EOF
-
   left_end=$((start + 4))
   if [[ "$left_end" -gt "$end" ]]; then
     left_end="$end"
   fi
-  for i in $(seq "$start" "$left_end"); do
-    emit_worker_pane "$i"
-  done
+  right_start=$((start + 5))
 
-  cat >> "$OUT" <<'EOF'
+  if [[ "$right_start" -le "$end" ]]; then
+    cat >> "$OUT" <<EOF
+  tab name="workers-${start}-${end}" {
+    pane split_direction="vertical" {
+      pane size="50%" split_direction="horizontal" {
+EOF
+    for i in $(seq "$start" "$left_end"); do
+      emit_worker_pane "$i"
+    done
+    cat >> "$OUT" <<'EOF'
       }
       pane size="50%" split_direction="horizontal" {
 EOF
-
-  right_start=$((start + 5))
-  if [[ "$right_start" -le "$end" ]]; then
     for i in $(seq "$right_start" "$end"); do
       emit_worker_pane "$i"
     done
-  fi
-
-  cat >> "$OUT" <<'EOF'
+    cat >> "$OUT" <<'EOF'
       }
     }
   }
 EOF
+  else
+    cat >> "$OUT" <<EOF
+  tab name="workers-${start}-${end}" {
+    pane split_direction="horizontal" {
+EOF
+    for i in $(seq "$start" "$left_end"); do
+      emit_worker_pane "$i"
+    done
+    cat >> "$OUT" <<'EOF'
+    }
+  }
+EOF
+  fi
 
   start=$((end + 1))
 done
