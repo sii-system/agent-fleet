@@ -328,6 +328,31 @@ harbor_prepare_web_mcp() {
   HARBOR_CC_WEB_MCP_SOURCE="$(python3 "$REPO_ROOT/Agents/utils/common/mcp/build.py" "$LOCAL_WHEEL_DIR")"
 }
 
+harbor_select_local_deps_python() {
+  if harbor_agent_is_dsh; then
+    printf '%s\n' "$HARBOR_OPIK_PYTHON"
+    return 0
+  fi
+  if [[ -n "${PYTHON_BIN:-}" ]]; then
+    printf '%s\n' "$PYTHON_BIN"
+    return 0
+  fi
+  if command -v python3.12 >/dev/null 2>&1 && python3.12 -m pip --version >/dev/null 2>&1; then
+    printf '%s\n' "python3.12"
+    return 0
+  fi
+  if [[ -n "${HARBOR_OPIK_PYTHON:-}" && -x "${HARBOR_OPIK_PYTHON:-}" ]] \
+    && "$HARBOR_OPIK_PYTHON" -m pip --version >/dev/null 2>&1; then
+    printf '%s\n' "$HARBOR_OPIK_PYTHON"
+    return 0
+  fi
+  if command -v python3.12 >/dev/null 2>&1; then
+    printf '%s\n' "python3.12"
+  else
+    printf '%s\n' "python3"
+  fi
+}
+
 harbor_prepare_or_select_wheels() {
   validate_verifier_runtime_bundle_transport || return 1
   mkdir -p "$RUNTIME_DIR"
@@ -391,10 +416,8 @@ harbor_prepare_or_select_wheels() {
   elif harbor_agent_is_pi; then
     prepare_pi_cache=1
   fi
-  local prepare_python_bin="${PYTHON_BIN:-python3}"
-  if harbor_agent_is_dsh; then
-    prepare_python_bin="$HARBOR_OPIK_PYTHON"
-  fi
+  local prepare_python_bin
+  prepare_python_bin="$(harbor_select_local_deps_python)"
   if (cd "$SCRIPT_DIR" && PYTHON_BIN="$prepare_python_bin" WHEEL_DIR="$LOCAL_WHEEL_DIR" CACHE_SCHEMA=3 CLAUDE_CODE_VERSION="$CLAUDE_CODE_VERSION" CLAUDE_CODE_TGZ_BASENAME="$CLAUDE_CODE_TGZ_BASENAME" PREPARE_OPENCODE_CACHE="$prepare_opencode_cache" OPENCODE_VERSION="$OPENCODE_VERSION" OPENCODE_TGZ_BASENAME="$OPENCODE_TGZ_BASENAME" OPENCODE_LINUX_X64_TGZ_BASENAME="$OPENCODE_LINUX_X64_TGZ_BASENAME" PREPARE_PI_CACHE="$prepare_pi_cache" PI_VERSION="$PI_VERSION" PI_TGZ_BASENAME="$PI_TGZ_BASENAME" PI_NODE_RUNTIME_BASENAME="$PI_NODE_RUNTIME_BASENAME" PI_RUNTIME_BASENAME="$PI_RUNTIME_BASENAME" ./prepare_local_deps.sh 2>&1 | tee -a "$LOCAL_DEPS_LOG_FILE"); then
     harbor_build_verifier_runtime_bundle || {
       echo "failed" > "$status_file"
