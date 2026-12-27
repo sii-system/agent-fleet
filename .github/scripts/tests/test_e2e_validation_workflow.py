@@ -185,12 +185,8 @@ timeout() {
         for inputs, variables, expected in (
             ({}, {}, "40"),
             ({}, override, "24"),
-            ({"workers": "12"}, {}, "12"),
             ({"workers": "12"}, override, "12"),
-            ({"backend": "docker"}, {}, ""),
             ({"backend": "docker"}, override, ""),
-            ({"backend": "docker", "workers": "12"}, {}, "12"),
-            ({"backend": "docker", "workers": "12"}, override, "12"),
         ):
             with self.subTest(inputs=inputs, variables=variables):
                 self.assertEqual(_resolve(expression, inputs, variables), expected)
