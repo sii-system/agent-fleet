@@ -1,17 +1,73 @@
 import asyncio
+import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
 import unittest
+from collections import deque
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
+import yaml
 from workflow_helpers import step_script, workflow_step
 
 ROOT = Path(__file__).resolve().parents[3]
 WORKFLOW = ROOT / ".github" / "workflows" / "harbor-e2e-validation.yml"
+
+
+def _truthy(value):
+    return value not in (None, False, 0, "")
+
+
+def _resolve(expression, inputs, variables=None):
+    """Evaluate the subset of Actions expressions used for backend routing."""
+    match = re.fullmatch(r"\$\{\{(.*)\}\}", expression, re.DOTALL)
+    if not match:
+        raise ValueError(f"Expected an Actions expression: {expression}")
+    tokens = deque(re.findall(r"'(?:''|[^'])*'|\w+(?:\.\w+)*|&&|\|\||==|!=|\S", match[1]))
+    contexts = {"inputs": inputs, "vars": variables or {}}
+    precedence = {"||": 1, "&&": 2, "==": 3, "!=": 3}
+
+    def parse(active=True, minimum=1):
+        token = tokens.popleft()
+        if token in ("(", "fromJSON"):
+            if token == "fromJSON" and tokens.popleft() != "(":
+                raise ValueError("Expected '(' after fromJSON")
+            value = parse(active)
+            if tokens.popleft() != ")":
+                raise ValueError("Expected ')'")
+            if active and token == "fromJSON":
+                value = json.loads(value)
+        elif token.startswith("'") and len(token) > 1:
+            value = token[1:-1].replace("''", "'")
+        elif token.isdigit():
+            value = int(token)
+        else:
+            context, key = token.split(".")
+            value = contexts[context].get(key, "") if active else None
+
+        while tokens and precedence.get(tokens[0], 0) >= minimum:
+            op = tokens.popleft()
+            skip = (op == "&&" and not _truthy(value)) or (op == "||" and _truthy(value))
+            # Consume skipped operands without resolving lookups or calling fromJSON.
+            right = parse(active and not skip, precedence[op] + 1)
+            if not active or skip:
+                continue
+            if op in ("==", "!="):
+                if isinstance(value, str) and isinstance(right, str):
+                    value, right = value.casefold(), right.casefold()
+                value = (value == right) if op == "==" else (value != right)
+            else:
+                value = right
+        return value
+
+    result = parse()
+    if tokens:
+        raise ValueError(f"Unexpected token: {tokens[0]}")
+    return result
 
 
 class E2eValidationWorkflowTest(unittest.TestCase):
@@ -95,7 +151,47 @@ timeout() {
             )
             self.assertEqual((root / "output").read_text(), "status=0\n")
 
-    def test_schedule_keeps_docker_and_full_runfield_dispatch_matches_image_sync(self):
+    def test_backend_routing(self):
+        workflow = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
+        backend_input = workflow["on"]["workflow_dispatch"]["inputs"]["backend"]
+        self.assertEqual(backend_input["default"], "runfield")
+        self.assertEqual(backend_input["options"], ["runfield", "docker"])
+
+        job = workflow["jobs"]["e2e"]
+        steps = {step["name"]: step for step in job["steps"] if "name" in step}
+        for inputs, backend in (
+            ({}, "runfield"),
+            ({"backend": "runfield"}, "runfield"),
+            ({"backend": "docker"}, "docker"),
+        ):
+            with self.subTest(inputs=inputs):
+                docker = backend == "docker"
+                self.assertEqual(
+                    _resolve(workflow["concurrency"]["group"], inputs),
+                    "harbor-e2e-validation" if docker else "harbor-e2e-validation-runfield",
+                )
+                self.assertEqual(
+                    _resolve(job["runs-on"], inputs),
+                    ["self-hosted", "Linux", "X64", "bare-metal" if docker else "container"],
+                )
+                self.assertEqual(_resolve(job["timeout-minutes"], inputs), 480 if docker else 240)
+                self.assertEqual(_truthy(_resolve(steps["Check disk headroom"]["if"], inputs)), docker)
+                for name in ("Validate prerequisites", "Check host capacity"):
+                    self.assertEqual(_resolve(steps[name]["env"]["BACKEND"], inputs), backend, name)
+
+    def test_requested_workers(self):
+        expression = workflow_step(WORKFLOW, "Check host capacity")["env"]["REQUESTED_WORKERS"]
+        override = {"RUNFIELD_NIGHTLY_WORKERS": "24"}
+        for inputs, variables, expected in (
+            ({}, {}, "40"),
+            ({}, override, "24"),
+            ({"workers": "12"}, override, "12"),
+            ({"backend": "docker"}, override, ""),
+        ):
+            with self.subTest(inputs=inputs, variables=variables):
+                self.assertEqual(_resolve(expression, inputs, variables), expected)
+
+    def test_schedule_runs_runfield_matching_image_sync_and_docker_is_opt_in(self):
         image_workflow = ROOT / ".github/workflows/harbor-terminalbench-images.yml"
         with tempfile.TemporaryDirectory() as tmp:
             output = Path(tmp) / "output"
@@ -107,24 +203,25 @@ timeout() {
             params = dict(line.split("=", 1) for line in output.read_text().splitlines())
             subprocess.run(["bash", "-c", step_script(image_workflow, "Resolve image task list")],
                            env=env, cwd=ROOT, check=True)
-            self.assertEqual(params["backend"], "docker")
-            self.assertEqual(params["tasks"], "")
-            self.assertEqual(int(params["expected_trials"]), 89)
-
-            dispatch_all_output = Path(tmp) / "dispatch-all-output"
-            subprocess.run(
-                ["bash", "-c", step_script(WORKFLOW, "Resolve run parameters")],
-                env={**env, "GITHUB_OUTPUT": str(dispatch_all_output), "EVENT_NAME": "workflow_dispatch",
-                     "INPUT_BACKEND": "runfield", "INPUT_TASKS": "all"},
-                cwd=ROOT, check=True, capture_output=True,
-            )
-            dispatch_all = dict(line.split("=", 1) for line in dispatch_all_output.read_text().splitlines())
-            tasks = dispatch_all["tasks"].split(",")
+            tasks = params["tasks"].split(",")
+            self.assertEqual(params["backend"], "runfield")
             self.assertEqual(tasks, (Path(tmp) / "runfield-image-tasks.txt").read_text().splitlines())
-            self.assertEqual(len(tasks), int(dispatch_all["expected_trials"]))
+            self.assertEqual(len(tasks), int(params["expected_trials"]))
             self.assertEqual(len(tasks), 86)
             self.assertIn("fix-git", tasks)
             self.assertTrue({"install-windows-3.11", "qemu-alpine-ssh", "qemu-startup"}.isdisjoint(tasks))
+
+            docker_all_output = Path(tmp) / "docker-all-output"
+            subprocess.run(
+                ["bash", "-c", step_script(WORKFLOW, "Resolve run parameters")],
+                env={**env, "GITHUB_OUTPUT": str(docker_all_output), "EVENT_NAME": "workflow_dispatch",
+                     "INPUT_BACKEND": "docker", "INPUT_TASKS": "all"},
+                cwd=ROOT, check=True, capture_output=True,
+            )
+            docker_all = dict(line.split("=", 1) for line in docker_all_output.read_text().splitlines())
+            self.assertEqual(docker_all["backend"], "docker")
+            self.assertEqual(docker_all["tasks"], "")
+            self.assertEqual(int(docker_all["expected_trials"]), 89)
 
     def test_task_selection_cannot_inject_workflow_outputs(self):
         with tempfile.TemporaryDirectory() as tmp:

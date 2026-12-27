@@ -3,9 +3,11 @@
 The [random nightly](harbor-runfield-nightly.md) samples 10 tasks from one
 benchmark on Runfield every four hours. Manual runs can select Docker
 (20 tasks by default) or set a sample size of 1–20 on either backend.
-`harbor-e2e-validation.yml` runs all Terminal-Bench 2.1 tasks on Docker on its
-schedule. Manual dispatch defaults to the four-task Docker canary and offers
-Runfield with prebuilt images from the separate `terminal-bench21` project.
+`harbor-e2e-validation.yml` runs the Runfield-compatible Terminal-Bench 2.1
+tasks on Runfield on its schedule using prebuilt images from the separate
+`terminal-bench21` project. Manual dispatch defaults to the four-task Runfield
+canary and offers opt-in bare-metal Docker (`backend=docker`, with the full
+89-task set via `tasks=all`).
 
 The random nightly excludes registry tasks whose published `environment.gpus`
 is greater than zero before sampling. CPU tasks from mixed benchmarks remain
