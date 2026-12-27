@@ -8,6 +8,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
+import yaml
 from workflow_helpers import step_script, workflow_step
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -95,7 +96,22 @@ timeout() {
             )
             self.assertEqual((root / "output").read_text(), "status=0\n")
 
-    def test_schedule_keeps_docker_and_full_runfield_dispatch_matches_image_sync(self):
+    def test_schedule_runs_runfield_matching_image_sync_and_docker_is_opt_in(self):
+        workflow = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
+        backend_input = workflow["on"]["workflow_dispatch"]["inputs"]["backend"]
+        self.assertEqual(backend_input["default"], "runfield")
+        self.assertEqual(backend_input["options"], ["runfield", "docker"])
+
+        job = workflow["jobs"]["e2e"]
+        self.assertIn("inputs.backend || 'runfield'", workflow["concurrency"]["group"])
+        self.assertIn("inputs.backend || 'runfield'", job["runs-on"])
+        self.assertIn("inputs.backend || 'runfield'", job["timeout-minutes"])
+        self.assertIn("inputs.backend || 'runfield'", workflow_step(WORKFLOW, "Check disk headroom")["if"])
+        self.assertIn(
+            "inputs.backend || 'runfield'",
+            workflow_step(WORKFLOW, "Check host capacity")["env"]["REQUESTED_WORKERS"],
+        )
+
         image_workflow = ROOT / ".github/workflows/harbor-terminalbench-images.yml"
         with tempfile.TemporaryDirectory() as tmp:
             output = Path(tmp) / "output"
@@ -107,24 +123,25 @@ timeout() {
             params = dict(line.split("=", 1) for line in output.read_text().splitlines())
             subprocess.run(["bash", "-c", step_script(image_workflow, "Resolve image task list")],
                            env=env, cwd=ROOT, check=True)
-            self.assertEqual(params["backend"], "docker")
-            self.assertEqual(params["tasks"], "")
-            self.assertEqual(int(params["expected_trials"]), 89)
-
-            dispatch_all_output = Path(tmp) / "dispatch-all-output"
-            subprocess.run(
-                ["bash", "-c", step_script(WORKFLOW, "Resolve run parameters")],
-                env={**env, "GITHUB_OUTPUT": str(dispatch_all_output), "EVENT_NAME": "workflow_dispatch",
-                     "INPUT_BACKEND": "runfield", "INPUT_TASKS": "all"},
-                cwd=ROOT, check=True, capture_output=True,
-            )
-            dispatch_all = dict(line.split("=", 1) for line in dispatch_all_output.read_text().splitlines())
-            tasks = dispatch_all["tasks"].split(",")
+            tasks = params["tasks"].split(",")
+            self.assertEqual(params["backend"], "runfield")
             self.assertEqual(tasks, (Path(tmp) / "runfield-image-tasks.txt").read_text().splitlines())
-            self.assertEqual(len(tasks), int(dispatch_all["expected_trials"]))
+            self.assertEqual(len(tasks), int(params["expected_trials"]))
             self.assertEqual(len(tasks), 86)
             self.assertIn("fix-git", tasks)
             self.assertTrue({"install-windows-3.11", "qemu-alpine-ssh", "qemu-startup"}.isdisjoint(tasks))
+
+            docker_all_output = Path(tmp) / "docker-all-output"
+            subprocess.run(
+                ["bash", "-c", step_script(WORKFLOW, "Resolve run parameters")],
+                env={**env, "GITHUB_OUTPUT": str(docker_all_output), "EVENT_NAME": "workflow_dispatch",
+                     "INPUT_BACKEND": "docker", "INPUT_TASKS": "all"},
+                cwd=ROOT, check=True, capture_output=True,
+            )
+            docker_all = dict(line.split("=", 1) for line in docker_all_output.read_text().splitlines())
+            self.assertEqual(docker_all["backend"], "docker")
+            self.assertEqual(docker_all["tasks"], "")
+            self.assertEqual(int(docker_all["expected_trials"]), 89)
 
     def test_task_selection_cannot_inject_workflow_outputs(self):
         with tempfile.TemporaryDirectory() as tmp:

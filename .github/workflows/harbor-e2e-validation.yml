@@ -17,11 +17,11 @@ name: Harbor Terminal-Bench 2.1 Nightly
         required: false
         type: string
       backend:
-        description: Docker on bare metal or Runfield on a container runner
+        description: Runfield on a container runner or Docker on bare metal
         required: false
-        default: docker
+        default: runfield
         type: choice
-        options: [docker, runfield]
+        options: [runfield, docker]
   schedule:
     - cron: "37 18 * * *"
 
@@ -30,15 +30,15 @@ permissions:
 
 concurrency:
   # An offline bare-metal runner must not block remote Runfield trials.
-  group: ${{ inputs.backend == 'runfield' && 'harbor-e2e-validation-runfield' || 'harbor-e2e-validation' }}
+  group: ${{ (inputs.backend || 'runfield') == 'runfield' && 'harbor-e2e-validation-runfield' || 'harbor-e2e-validation' }}
   cancel-in-progress: false
 
 jobs:
   e2e:
     name: Harbor terminalbench21 e2e
-    runs-on: ${{ fromJSON(inputs.backend == 'runfield' && '["self-hosted","Linux","X64","container"]' || '["self-hosted","Linux","X64","bare-metal"]') }}
+    runs-on: ${{ fromJSON((inputs.backend || 'runfield') == 'runfield' && '["self-hosted","Linux","X64","container"]' || '["self-hosted","Linux","X64","bare-metal"]') }}
     environment: self-hosted-env
-    timeout-minutes: ${{ inputs.backend == 'runfield' && 240 || 480 }}
+    timeout-minutes: ${{ (inputs.backend || 'runfield') == 'runfield' && 240 || 480 }}
 
     steps:
       - name: Repair stale Harbor artifact permissions
@@ -81,10 +81,10 @@ jobs:
 
       - name: Validate prerequisites
         env:
-          BACKEND: ${{ inputs.backend || 'docker' }}
+          BACKEND: ${{ inputs.backend || 'runfield' }}
         run: |
           set -euo pipefail
-          backend="${BACKEND:-docker}"
+          backend="${BACKEND:-runfield}"
           if [[ "$backend" == "docker" ]]; then
             export AGENT_FLEET_REQUIRE_DOCKER=1
           else
@@ -124,11 +124,11 @@ jobs:
       - name: Check host capacity
         id: capacity
         env:
-          BACKEND: ${{ inputs.backend || 'docker' }}
-          REQUESTED_WORKERS: ${{ inputs.workers || ((inputs.backend == 'runfield') && (vars.RUNFIELD_NIGHTLY_WORKERS || '40')) || '' }}
+          BACKEND: ${{ inputs.backend || 'runfield' }}
+          REQUESTED_WORKERS: ${{ inputs.workers || (((inputs.backend || 'runfield') == 'runfield') && (vars.RUNFIELD_NIGHTLY_WORKERS || '40')) || '' }}
         run: |
           set -euo pipefail
-          if [[ "${BACKEND:-docker}" == "runfield" ]]; then
+          if [[ "${BACKEND:-runfield}" == "runfield" ]]; then
             workers="${REQUESTED_WORKERS:-40}"
             if [[ ! "$workers" =~ ^[1-9][0-9]?$ ]] || (( workers > 64 )); then
               echo "::error::Runfield workers must be an integer between 1 and 64" >&2
@@ -141,7 +141,7 @@ jobs:
           fi
 
       - name: Check disk headroom
-        if: ${{ inputs.backend != 'runfield' }}
+        if: ${{ (inputs.backend || 'runfield') != 'runfield' }}
         env:
           MINIMUM_FREE_GB: "200"
         run: |
@@ -184,7 +184,7 @@ jobs:
             exit 1
           fi
           agent="${INPUT_AGENT:-claude-code}"
-          backend="${INPUT_BACKEND:-docker}"
+          backend="${INPUT_BACKEND:-runfield}"
           if [[ "$backend" == runfield ]]; then
             tasks="$(python3 .github/scripts/runfield_terminalbench_tasks.py --tasks="$tasks" | paste -sd, -)"
           fi
