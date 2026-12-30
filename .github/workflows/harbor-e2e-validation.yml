@@ -22,8 +22,6 @@ name: Harbor Terminal-Bench 2.1 Nightly
         default: runfield
         type: choice
         options: [runfield, docker]
-  schedule:
-    - cron: "37 18 * * *"
 
 permissions:
   contents: read

@@ -32,8 +32,6 @@ name: Harbor Random Bench Nightly
         required: false
         default: claude-code
         type: string
-  schedule:
-    - cron: "47 */4 * * *"
 
 permissions:
   contents: read
