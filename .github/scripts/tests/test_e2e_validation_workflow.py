@@ -191,18 +191,18 @@ timeout() {
             with self.subTest(inputs=inputs, variables=variables):
                 self.assertEqual(_resolve(expression, inputs, variables), expected)
 
-    def test_schedule_runs_runfield_matching_image_sync_and_docker_is_opt_in(self):
+    def test_full_runfield_dispatch_matches_image_sync_and_docker_is_opt_in(self):
         image_workflow = ROOT / ".github/workflows/harbor-terminalbench-images.yml"
         with tempfile.TemporaryDirectory() as tmp:
             output = Path(tmp) / "output"
             env = {**os.environ, "GITHUB_OUTPUT": str(output), "RUNNER_TEMP": tmp,
-                   "RUN_ID": "test", "GITHUB_WORKSPACE": str(ROOT), "EVENT_NAME": "schedule",
-                   "INPUT_TASKS": ""}
+                   "RUN_ID": "test", "GITHUB_WORKSPACE": str(ROOT), "EVENT_NAME": "workflow_dispatch",
+                   "INPUT_TASKS": "all"}
             subprocess.run(["bash", "-c", step_script(WORKFLOW, "Resolve run parameters")],
                            env=env, cwd=ROOT, check=True, capture_output=True)
             params = dict(line.split("=", 1) for line in output.read_text().splitlines())
             subprocess.run(["bash", "-c", step_script(image_workflow, "Resolve image task list")],
-                           env=env, cwd=ROOT, check=True)
+                           env={**env, "INPUT_TASKS": ""}, cwd=ROOT, check=True)
             tasks = params["tasks"].split(",")
             self.assertEqual(params["backend"], "runfield")
             self.assertEqual(tasks, (Path(tmp) / "runfield-image-tasks.txt").read_text().splitlines())

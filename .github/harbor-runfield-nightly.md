@@ -1,7 +1,8 @@
 # Harbor Random Bench Nightly on Runfield
 
 [Harbor Random Bench Nightly](workflows/harbor-self-hosted-nightly.yml) runs
-every four hours. It samples up to 10 CPU tasks from one benchmark and
+via manual dispatch (`workflow_dispatch`; its cron schedule is currently
+disabled). It defaults to sampling up to 10 CPU tasks from one benchmark and
 serializes Runfield runs because they share the `agent-fleet-nightly` project.
 
 1. **Prepare** records the cleanup target before any registry write. A bare-metal

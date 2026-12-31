@@ -1,13 +1,15 @@
 # Self-hosted Harbor nightly operations
 
-The [random nightly](harbor-runfield-nightly.md) samples 10 tasks from one
-benchmark on Runfield every four hours. Manual runs can select Docker
-(20 tasks by default) or set a sample size of 1–20 on either backend.
-`harbor-e2e-validation.yml` runs the Runfield-compatible Terminal-Bench 2.1
-tasks on Runfield on its schedule using prebuilt images from the separate
-`terminal-bench21` project. Manual dispatch defaults to the four-task Runfield
-canary and offers opt-in bare-metal Docker (`backend=docker`, with the full
-89-task set via `tasks=all`).
+Scheduled triggers for both Runfield nightly workflows are currently disabled;
+run them manually via `workflow_dispatch`. The
+[random nightly](harbor-runfield-nightly.md) defaults to sampling 10 tasks from
+one benchmark on Runfield. Manual runs can also select Docker (20 tasks by
+default) or set a sample size of 1–20 on either backend.
+`harbor-e2e-validation.yml` runs Runfield-compatible Terminal-Bench 2.1 tasks
+on Runfield using prebuilt images from the separate `terminal-bench21` project.
+Manual dispatch defaults to the four-task Runfield canary (or all 86
+Runfield-compatible tasks via `tasks=all`) and offers opt-in bare-metal Docker
+(`backend=docker`, with the full 89-task set via `tasks=all`).
 
 The random nightly excludes registry tasks whose published `environment.gpus`
 is greater than zero before sampling. CPU tasks from mixed benchmarks remain
@@ -18,7 +20,7 @@ Harbor starts. The filter reads the resolved dataset version's metadata
 without downloading task archives or images.
 
 Both workflows enable the Pi-backed Harbor Analyzer with
-`HARBOR_ANALYZER_ENABLED=1` for scheduled and manual runs. It uses the existing
+`HARBOR_ANALYZER_ENABLED=1`. It uses the existing
 nightly gateway credentials and model unless analyzer-specific overrides are
 configured, adding model requests and analysis time. Analyzer reports are
 included under `analyzer/` in the run artifacts and feed the published
@@ -207,9 +209,9 @@ benchmark. Selection validates task membership before launching Harbor.
 The optional `revision` input selects the checkout, including upstream PR refs
 such as `refs/pull/227/head`, while the workflow uses upstream's
 `self-hosted-env` credentials. Dispatch only trusted revisions. Empty revision
-uses the workflow commit. Scheduled runs retain their normal checkout and
-random selection. The workflow preserves its task selector before checking out
-the requested revision so older revisions can use the replay inputs too.
+uses the workflow commit. The workflow preserves its task selector before
+checking out the requested revision so older revisions can use the replay
+inputs too.
 
 Both workflows repair run artifact ownership before checkout and after
 cleanup, before artifact staging. Runner users need noninteractive sudo
@@ -218,4 +220,4 @@ run directory without traversing symlinks or expanding group/world access.
 
 Rerunning an old workflow run uses its original workflow revision. To test a
 merged workflow fix, dispatch a new run on the updated branch. Use the E2E
-manual canary first, then its full scheduled suite.
+manual canary first, then the full suite (`tasks=all`).

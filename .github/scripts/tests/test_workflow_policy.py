@@ -71,7 +71,7 @@ class WorkflowPolicyTest(unittest.TestCase):
         for name in ("harbor-e2e-validation.yml", "harbor-self-hosted-nightly.yml"):
             with self.subTest(workflow=name):
                 workflow = yaml.safe_load((WORKFLOWS / name).read_text())
-                self.assertEqual(set(workflow["on"]), {"workflow_dispatch", "schedule"})
+                self.assertEqual(set(workflow["on"]), {"workflow_dispatch"})
                 self.assertEqual(workflow["permissions"], {"contents": "read"})
                 self.assertIs(workflow["concurrency"]["cancel-in-progress"], False)
                 for job_id, job in workflow["jobs"].items():
